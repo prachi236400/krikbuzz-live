@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createApp } from './app.js';
 import { connectDatabase, disconnectDatabase } from './config/db.js';
 import { env } from './config/env.js';
+import { enqueueBallCommentary } from './services/commentaryQueue.js';
 import { setSimulatorHooks } from './services/matchService.js';
 import { scoreCompletedOver } from './services/predictionService.js';
 import { seedDatabase } from './services/seed.js';
@@ -15,9 +16,14 @@ async function bootstrap(): Promise<void> {
   const seedResult = await seedDatabase();
   console.log(`Seed ready (match=${seedResult.matchId}, admin=${seedResult.adminEmail})`);
 
-  const app = createApp();
+  let wsHub!: MatchWebSocketHub;
+  const app = createApp({
+    onChatMessage: (matchId, message) => {
+      wsHub.broadcast(matchId, { type: 'chat', matchId, message });
+    },
+  });
   const server = http.createServer(app);
-  const wsHub = new MatchWebSocketHub(server);
+  wsHub = new MatchWebSocketHub(server);
 
   setSimulatorHooks({
     onBallCreated: (payload) => {
@@ -43,6 +49,17 @@ async function bootstrap(): Promise<void> {
           },
         });
       }
+    },
+    onCommentaryRequested: (ball) => {
+      enqueueBallCommentary(ball, (event) => {
+        wsHub.broadcast(event.matchId, {
+          type: 'commentary',
+          matchId: event.matchId,
+          seq: event.seq,
+          commentary: event.commentary,
+          status: event.status,
+        });
+      });
     },
   });
 

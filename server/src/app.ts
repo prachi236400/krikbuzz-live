@@ -8,12 +8,12 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createHealthRouter } from './routes/health.js';
 import { createLeaderboardRouter } from './routes/leaderboard.js';
-import { createMatchesRouter } from './routes/matches.js';
+import { createMatchesRouter, type MatchesRouterDeps } from './routes/matches.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultClientDist = path.resolve(__dirname, '../../client/dist');
 
-export function createApp(): Express {
+export function createApp(deps: MatchesRouterDeps = {}): Express {
   const app = express();
 
   const allowedOrigins = env.CLIENT_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
@@ -34,7 +34,7 @@ export function createApp(): Express {
 
   app.use('/api', createHealthRouter());
   app.use('/api/auth', createAuthRouter());
-  app.use('/api/matches', createMatchesRouter());
+  app.use('/api/matches', createMatchesRouter(deps));
   app.use('/api/leaderboard', createLeaderboardRouter());
 
   // 404 for unknown API routes before SPA fallback

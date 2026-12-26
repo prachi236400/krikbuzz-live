@@ -1,8 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import { HttpError } from '../middleware/errorHandler.js';
+import { createChatRateLimiter } from '../middleware/rateLimit.js';
 import { validateBody } from '../middleware/validate.js';
+import { ChatMessage } from '../models/ChatMessage.js';
+import { askTheMatch, moderateChatMessage } from '../services/geminiService.js';
 import {
+  buildMatchContextForAI,
   generateNextBall,
   getBallsSince,
   getMatchOrThrow,
@@ -14,6 +19,10 @@ import {
   getUserPredictions,
   placePrediction,
 } from '../services/predictionService.js';
+
+export interface MatchesRouterDeps {
+  onChatMessage?: (matchId: string, message: Record<string, unknown>) => void;
+}
 
 const simulateSchema = z
   .object({
@@ -31,8 +40,21 @@ const predictionSchema = z.object({
   bucket: z.enum(['0-3', '4-6', '7-9', '10-12', '13-15', '16+']),
 });
 
-export function createMatchesRouter(): Router {
+const chatSchema = z.object({
+  text: z.string().trim().min(1, 'Message cannot be empty').max(280, 'Message cannot exceed 280 characters'),
+});
+
+const askSchema = z.object({
+  question: z
+    .string()
+    .trim()
+    .min(3, 'Question must be at least 3 characters')
+    .max(300, 'Question cannot exceed 300 characters'),
+});
+
+export function createMatchesRouter(deps: MatchesRouterDeps = {}): Router {
   const router = Router();
+  const chatRateLimiter = createChatRateLimiter();
 
   router.get('/', async (_req, res, next) => {
     try {
@@ -116,6 +138,107 @@ export function createMatchesRouter(): Router {
       await getMatchOrThrow(matchId);
       const leaderboard = await getLeaderboard(matchId);
       res.status(200).json({ matchId, leaderboard });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Fan chat (rate-limited 5 msgs / 10s / user, AI-moderated -> HTTP 422 on abuse)
+  router.get('/:id/chat', async (req, res, next) => {
+    try {
+      const matchId = req.params.id as string;
+      await getMatchOrThrow(matchId);
+      const messages = await ChatMessage.find({ matchId })
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean();
+
+      const serialized = messages.reverse().map((m) => ({
+        id: String(m._id),
+        matchId: m.matchId,
+        userId: String(m.userId),
+        userName: m.userName,
+        role: m.role,
+        text: m.text,
+        createdAt: m.createdAt instanceof Date ? m.createdAt.toISOString() : String(m.createdAt),
+      }));
+
+      res.status(200).json({ matchId, messages: serialized });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/:id/chat',
+    requireAuth,
+    validateBody(chatSchema),
+    chatRateLimiter,
+    async (req, res, next) => {
+      try {
+        const matchId = req.params.id as string;
+        await getMatchOrThrow(matchId);
+        const { text } = req.body as z.infer<typeof chatSchema>;
+
+        const moderation = await moderateChatMessage(text);
+        if (!moderation.allowed) {
+          throw new HttpError(
+            422,
+            moderation.reason ?? 'Message blocked by chat moderation',
+            'MODERATION_BLOCKED',
+            { source: moderation.source }
+          );
+        }
+
+        const created = await ChatMessage.create({
+          matchId,
+          userId: req.user!.id,
+          userName: req.user!.name,
+          role: req.user!.role,
+          text,
+          moderationStatus: 'approved',
+        });
+
+        const message = {
+          id: String(created._id),
+          matchId: created.matchId,
+          userId: String(created.userId),
+          userName: created.userName,
+          role: created.role,
+          text: created.text,
+          createdAt: created.createdAt.toISOString(),
+        };
+
+        deps.onChatMessage?.(matchId, message);
+        res.status(201).json({ message });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Grounded Ask the Match Q&A
+  router.post('/:id/ask', validateBody(askSchema), async (req, res, next) => {
+    try {
+      const matchId = req.params.id as string;
+      const { question } = req.body as z.infer<typeof askSchema>;
+      const context = await buildMatchContextForAI(matchId);
+      const result = await askTheMatch(context, question);
+
+      res.status(200).json({
+        matchId,
+        question,
+        answer: result.answer,
+        refused: result.refused,
+        source: result.source,
+        groundedOn: {
+          cycle: context.cycle,
+          innings: context.currentInnings,
+          score: `${context.currentInningsState.runs}/${context.currentInningsState.wickets}`,
+          overs: context.currentInningsState.overs,
+          ballsAnalyzed: context.totalBallsCurrentCycle,
+        },
+      });
     } catch (err) {
       next(err);
     }
