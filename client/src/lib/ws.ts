@@ -1,0 +1,156 @@
+import type {
+  BallEvent,
+  ChatMessageItem,
+  LeaderboardEntry,
+  MatchState,
+  WsConnectionStatus,
+} from '../types';
+
+export interface MatchWsCallbacks {
+  onStatusChange: (status: WsConnectionStatus) => void;
+  onSnapshot: (match: MatchState) => void;
+  onBall: (ball: BallEvent) => void;
+  onCommentary: (event: { seq: number; commentary: string; status: string }) => void;
+  onChat: (message: ChatMessageItem) => void;
+  onLeaderboard: (
+    entries: LeaderboardEntry[],
+    scoredOver?: { innings: number; over: number; actualRuns: number; actualBucket: string }
+  ) => void;
+  onError: (message: string) => void;
+}
+
+export class MatchWebSocketClient {
+  private ws: WebSocket | null = null;
+  private lastSeq = 0;
+  private stopped = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+  private readonly matchId: string;
+  private readonly callbacks: MatchWsCallbacks;
+
+  constructor(matchId: string, initialSince: number, callbacks: MatchWsCallbacks) {
+    this.matchId = matchId;
+    this.lastSeq = Math.max(0, initialSince);
+    this.callbacks = callbacks;
+  }
+
+  public start(): void {
+    this.stopped = false;
+    this.connect();
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
+      this.ws = null;
+    }
+    this.callbacks.onStatusChange('offline');
+  }
+
+  public updateLastSeq(seq: number): void {
+    if (seq > this.lastSeq) {
+      this.lastSeq = seq;
+    }
+  }
+
+  private buildUrl(): string {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${protocol}//${window.location.host}/ws?matchId=${encodeURIComponent(this.matchId)}&since=${this.lastSeq}`;
+  }
+
+  private connect(): void {
+    if (this.stopped) return;
+
+    this.callbacks.onStatusChange(this.reconnectAttempt === 0 ? 'connecting' : 'reconnecting');
+
+    const socket = new WebSocket(this.buildUrl());
+    this.ws = socket;
+
+    socket.onopen = () => {
+      this.reconnectAttempt = 0;
+      this.callbacks.onStatusChange('replaying');
+    };
+
+    socket.onmessage = (event) => {
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(String(event.data)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      switch (data.type) {
+        case 'snapshot':
+          if (data.match) {
+            this.callbacks.onSnapshot(data.match as MatchState);
+          }
+          break;
+        case 'ball': {
+          const ball = data as unknown as BallEvent;
+          if (ball.seq > this.lastSeq) {
+            this.lastSeq = ball.seq;
+            this.callbacks.onBall(ball);
+          }
+          break;
+        }
+        case 'replay_complete':
+          if (typeof data.lastSeq === 'number' && data.lastSeq > this.lastSeq) {
+            this.lastSeq = data.lastSeq;
+          }
+          this.callbacks.onStatusChange('live');
+          break;
+        case 'commentary':
+          this.callbacks.onCommentary({
+            seq: Number(data.seq),
+            commentary: String(data.commentary ?? ''),
+            status: String(data.status ?? 'ready'),
+          });
+          break;
+        case 'chat':
+          if (data.message) {
+            this.callbacks.onChat(data.message as ChatMessageItem);
+          }
+          break;
+        case 'leaderboard':
+          if (Array.isArray(data.entries)) {
+            this.callbacks.onLeaderboard(
+              data.entries as LeaderboardEntry[],
+              data.scoredOver as
+                | { innings: number; over: number; actualRuns: number; actualBucket: string }
+                | undefined
+            );
+          }
+          break;
+        case 'error':
+          this.callbacks.onError(String(data.error ?? 'WebSocket error'));
+          break;
+        default:
+          break;
+      }
+    };
+
+    socket.onclose = () => {
+      if (this.stopped) return;
+      this.scheduleReconnect();
+    };
+
+    socket.onerror = () => {
+      // onclose handles reconnect cleanly
+    };
+  }
+
+  private scheduleReconnect(): void {
+    this.callbacks.onStatusChange('reconnecting');
+    const delayMs = Math.min(10000, 1000 * Math.pow(1.6, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.connect();
+    }, delayMs);
+  }
+}
