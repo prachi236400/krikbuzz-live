@@ -5,6 +5,7 @@ import cors from 'cors';
 import express, { type Express } from 'express';
 import { env } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
+import { createAuthRouter } from './routes/auth.js';
 import { createHealthRouter } from './routes/health.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,7 @@ export function createApp(): Express {
   app.use(express.json({ limit: '64kb' }));
 
   app.use('/api', createHealthRouter());
+  app.use('/api/auth', createAuthRouter());
 
   // 404 for unknown API routes before SPA fallback
   app.use('/api', notFoundHandler);
