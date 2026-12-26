@@ -4,6 +4,7 @@ import { ApiError, api } from '../lib/api';
 import {
   PREDICTION_BUCKETS,
   type AuthUser,
+  type BallEvent,
   type MatchState,
   type PredictionBucket,
   type PredictionRecord,
@@ -11,6 +12,7 @@ import {
 
 interface PredictionPanelProps {
   match: MatchState | null;
+  recentBalls: BallEvent[];
   user: AuthUser | null;
   predictions: PredictionRecord[];
   onPredictionCreated: (prediction: PredictionRecord) => void;
@@ -19,6 +21,7 @@ interface PredictionPanelProps {
 
 export function PredictionPanel({
   match,
+  recentBalls,
   user,
   predictions,
   onPredictionCreated,
@@ -60,7 +63,10 @@ export function PredictionPanel({
     if (match.status === 'completed') return true;
     if (match.currentInnings > targetInnings) return true;
     if (match.currentInnings < targetInnings) return false;
-    return match.inningsState.legalBalls > (targetOver - 1) * 6;
+    const hasBallInOver = recentBalls.some(
+      (b) => b.cycle === match.cycle && b.innings === targetInnings && b.over === targetOver
+    );
+    return hasBallInOver || match.inningsState.legalBalls > (targetOver - 1) * 6;
   };
 
   const existingForSelection = match

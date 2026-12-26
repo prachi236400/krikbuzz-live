@@ -21,6 +21,19 @@ export function createChatRateLimiter(
 
     const now = Date.now();
     const cutoff = now - windowMs;
+
+    // Periodic pruning keeps in-memory map bounded over long uptime
+    if (userMessageTimestamps.size > 1000) {
+      for (const [id, timestamps] of userMessageTimestamps.entries()) {
+        const active = timestamps.filter((ts) => ts > cutoff);
+        if (active.length === 0) {
+          userMessageTimestamps.delete(id);
+        } else {
+          userMessageTimestamps.set(id, active);
+        }
+      }
+    }
+
     const recent = (userMessageTimestamps.get(userId) ?? []).filter((ts) => ts > cutoff);
 
     if (recent.length >= maxMessages) {

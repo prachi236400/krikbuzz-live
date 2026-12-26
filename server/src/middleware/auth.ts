@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import jwt, { type SignOptions } from 'jsonwebtoken';
 import { env } from '../config/env.js';
-import type { UserRole } from '../models/User.js';
+import { User, type UserRole } from '../models/User.js';
 import { HttpError } from './errorHandler.js';
 
 export interface AuthUser {
@@ -48,7 +48,9 @@ function extractBearerToken(req: Request): string | null {
 }
 
 export function verifyToken(token: string): AuthUser {
-  const decoded = jwt.verify(token, env.JWT_SECRET) as JwtPayload;
+  const decoded = jwt.verify(token, env.JWT_SECRET, {
+    algorithms: ['HS256'],
+  }) as JwtPayload;
   if (!decoded || !decoded.sub || !decoded.email || !decoded.role) {
     throw new HttpError(401, 'Invalid authentication token', 'INVALID_TOKEN');
   }
@@ -75,7 +77,11 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
   }
 }
 
-export function requireAdmin(req: Request, _res: Response, next: NextFunction): void {
+export async function requireAdmin(
+  req: Request,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
   if (!req.user) {
     next(new HttpError(401, 'Authentication required', 'UNAUTHORIZED'));
     return;
@@ -84,5 +90,15 @@ export function requireAdmin(req: Request, _res: Response, next: NextFunction): 
     next(new HttpError(403, 'Admin privileges required', 'FORBIDDEN'));
     return;
   }
-  next();
+  try {
+    // Re-verify persisted role so demoted or deleted admin accounts cannot reuse stale JWTs
+    const current = await User.findById(req.user.id).select('role').lean();
+    if (!current || current.role !== 'admin') {
+      next(new HttpError(403, 'Admin privileges required', 'FORBIDDEN'));
+      return;
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
 }

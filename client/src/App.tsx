@@ -258,6 +258,7 @@ function MatchCentre() {
           {mobileTab === 'predict' && (
             <PredictionPanel
               match={match}
+              recentBalls={balls}
               user={user}
               predictions={predictions}
               onPredictionCreated={handlePredictionCreated}
@@ -330,6 +331,7 @@ function MatchCentre() {
             {sideTab === 'predict' && (
               <PredictionPanel
                 match={match}
+                recentBalls={balls}
                 user={user}
                 predictions={predictions}
                 onPredictionCreated={handlePredictionCreated}

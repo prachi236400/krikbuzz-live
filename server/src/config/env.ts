@@ -13,6 +13,8 @@ const booleanString = z
   .default('true')
   .transform((value) => value === 'true');
 
+const DEV_JWT_SECRET = 'dev-only-krikbuzz-secret-change-in-prod-12345';
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -22,7 +24,7 @@ const envSchema = z.object({
   JWT_SECRET: z
     .string()
     .min(16, 'JWT_SECRET must be at least 16 characters')
-    .default('dev-only-krikbuzz-secret-change-in-prod-12345'),
+    .default(DEV_JWT_SECRET),
   JWT_EXPIRES_IN: z.string().default('7d'),
   DEMO_MATCH_ID: z.string().min(1).default('demo'),
   SIMULATOR_ENABLED: booleanString,
@@ -43,3 +45,13 @@ if (!parsed.success) {
 }
 
 export const env = parsed.data;
+
+if (
+  env.NODE_ENV === 'production' &&
+  (env.JWT_SECRET === DEV_JWT_SECRET || env.JWT_SECRET.length < 32)
+) {
+  console.error(
+    'Insecure configuration: JWT_SECRET must be explicitly set to at least 32 random characters in production.'
+  );
+  process.exit(1);
+}

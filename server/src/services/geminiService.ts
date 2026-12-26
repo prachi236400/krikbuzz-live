@@ -397,11 +397,20 @@ export async function askTheMatch(
   question: string,
   options?: GeminiCallOptions
 ): Promise<AskMatchResult> {
-  // Fast refusal on clearly unanswerable topics before spending Gemini quota
+  // Fast refusal on clearly unanswerable topics or empty match cycle before spending Gemini quota
   if (UNANSWERABLE_TOPICS.test(question)) {
     return {
       answer:
         "I can't answer that because the stored match data does not contain that information. Ask about the score, overs, run rate, wickets, extras, top batters, top bowlers, or recent deliveries.",
+      refused: true,
+      source: 'fallback',
+    };
+  }
+
+  if (context.totalBallsCurrentCycle === 0) {
+    return {
+      answer:
+        'No deliveries have been recorded in the current match cycle yet, so there are no match statistics to report yet.',
       refused: true,
       source: 'fallback',
     };

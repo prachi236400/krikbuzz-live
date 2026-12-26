@@ -15,6 +15,7 @@ const defaultClientDist = path.resolve(__dirname, '../../client/dist');
 
 export function createApp(deps: MatchesRouterDeps = {}): Express {
   const app = express();
+  app.disable('x-powered-by');
 
   const allowedOrigins = env.CLIENT_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
   app.use(

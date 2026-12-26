@@ -242,5 +242,21 @@ describe('Gemini AI service guardrails', () => {
     assert.equal(degraded.degradedReason, 'rate_limited');
     assert.equal(degraded.refused, false);
     assert.match(degraded.answer, /42\/2/);
+
+    // Empty match cycle refuses immediately before spending Gemini quota
+    let calledOnEmpty = false;
+    const emptyRefusal = await askTheMatch(
+      { ...sampleContext, totalBallsCurrentCycle: 0 },
+      'What is the current score?',
+      {
+        apiKey: 'test-key',
+        fetchImpl: async () => {
+          calledOnEmpty = true;
+          return new Response('', { status: 200 });
+        },
+      }
+    );
+    assert.equal(emptyRefusal.refused, true);
+    assert.equal(calledOnEmpty, false);
   });
 });

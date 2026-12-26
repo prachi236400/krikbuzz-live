@@ -74,6 +74,7 @@ describe('Krikbuzz Live REST API integration', () => {
     const health = await request.get('/api/health').expect(200);
     assert.equal(health.body.status, 'ok');
     assert.equal(health.body.database, 'connected');
+    assert.equal(health.headers['x-powered-by'], undefined);
 
     const root = await request.get('/').expect(200);
     assert.match(root.text, /Krikbuzz Live/);
@@ -144,6 +145,15 @@ describe('Krikbuzz Live REST API integration', () => {
 
     const ballsSince1 = await request.get(`/api/matches/${MATCH_ID}/balls?since=1`).expect(200);
     assert.equal(ballsSince1.body.balls.length, 0);
+
+    // Demoted admin with a still-valid JWT must be blocked (403) server-side
+    await User.updateOne({ email: env.ADMIN_EMAIL.toLowerCase() }, { $set: { role: 'fan' } });
+    await request
+      .post(`/api/matches/${MATCH_ID}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ runsOffBat: 1 })
+      .expect(403);
+    await User.updateOne({ email: env.ADMIN_EMAIL.toLowerCase() }, { $set: { role: 'admin' } });
   });
 
   it('enforces one prediction per over, buckets 0-5/6-10/11+, locks when over starts, scores 10/3/0, and ranks leaderboard', async () => {
