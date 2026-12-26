@@ -9,6 +9,11 @@ import {
   listMatches,
   serializeMatch,
 } from '../services/matchService.js';
+import {
+  getLeaderboard,
+  getUserPredictions,
+  placePrediction,
+} from '../services/predictionService.js';
 
 const simulateSchema = z
   .object({
@@ -19,6 +24,12 @@ const simulateSchema = z
     dismissal: z.string().trim().max(80).nullable().optional(),
   })
   .optional();
+
+const predictionSchema = z.object({
+  innings: z.union([z.literal(1), z.literal(2)]),
+  over: z.number().int().min(1).max(20),
+  bucket: z.enum(['0-3', '4-6', '7-9', '10-12', '13-15', '16+']),
+});
 
 export function createMatchesRouter(): Router {
   const router = Router();
@@ -68,6 +79,43 @@ export function createMatchesRouter(): Router {
         count: balls.length,
         balls,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Predictions (fan/admin authenticated)
+  router.get('/:id/predictions', requireAuth, async (req, res, next) => {
+    try {
+      const data = await getUserPredictions(req.params.id as string, req.user!.id);
+      res.status(200).json({ matchId: req.params.id, ...data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/:id/predictions',
+    requireAuth,
+    validateBody(predictionSchema),
+    async (req, res, next) => {
+      try {
+        const body = req.body as z.infer<typeof predictionSchema>;
+        const prediction = await placePrediction(req.params.id as string, req.user!, body);
+        res.status(201).json({ prediction });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Match leaderboard
+  router.get('/:id/leaderboard', async (req, res, next) => {
+    try {
+      const matchId = req.params.id as string;
+      await getMatchOrThrow(matchId);
+      const leaderboard = await getLeaderboard(matchId);
+      res.status(200).json({ matchId, leaderboard });
     } catch (err) {
       next(err);
     }

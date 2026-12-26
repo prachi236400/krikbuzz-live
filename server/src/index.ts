@@ -3,6 +3,7 @@ import { createApp } from './app.js';
 import { connectDatabase, disconnectDatabase } from './config/db.js';
 import { env } from './config/env.js';
 import { setSimulatorHooks } from './services/matchService.js';
+import { scoreCompletedOver } from './services/predictionService.js';
 import { seedDatabase } from './services/seed.js';
 import { startSimulator, stopSimulator } from './services/simulator.js';
 import { MatchWebSocketHub } from './ws/wsServer.js';
@@ -21,6 +22,27 @@ async function bootstrap(): Promise<void> {
   setSimulatorHooks({
     onBallCreated: (payload) => {
       wsHub.broadcastBall(payload.matchId, payload);
+    },
+    onOverCompleted: async (matchId, completedOver) => {
+      const summary = await scoreCompletedOver(
+        matchId,
+        completedOver.cycle,
+        completedOver.innings,
+        completedOver.over
+      );
+      if (summary.scoredCount > 0) {
+        wsHub.broadcast(matchId, {
+          type: 'leaderboard',
+          matchId,
+          entries: summary.leaderboard,
+          scoredOver: {
+            innings: summary.innings,
+            over: summary.over,
+            actualRuns: summary.actualRuns,
+            actualBucket: summary.actualBucket,
+          },
+        });
+      }
     },
   });
 
