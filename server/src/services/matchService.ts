@@ -217,7 +217,19 @@ export async function generateNextBall(
 
     const seq = match.nextSeq;
     const outcome = outcomeOverride ?? generateRandomOutcome();
-    const applied = applyBallOutcome(match, outcome);
+    const matchPlain = match.toObject();
+    const applied = applyBallOutcome(
+      {
+        maxOvers: matchPlain.maxOvers,
+        teams: matchPlain.teams,
+        cycle: matchPlain.cycle,
+        currentInnings: matchPlain.currentInnings,
+        target: matchPlain.target,
+        firstInningsSummary: matchPlain.firstInningsSummary,
+        inningsState: matchPlain.inningsState,
+      },
+      outcome
+    );
     const now = new Date();
 
     const ballDoc = await Ball.create({

@@ -145,7 +145,7 @@ const inningsStateSchema = new Schema<InningsState>(
     nonStriker: { type: String, required: true },
     bowler: { type: String, required: true },
     nextBatterIndex: { type: Number, required: true, default: 2 },
-    lastOverBowler: { type: String, required: true, default: '' },
+    lastOverBowler: { type: String, default: '' },
     batterStats: { type: [batterStatsSchema], default: [] },
     bowlerStats: { type: [bowlerStatsSchema], default: [] },
   },
