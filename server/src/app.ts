@@ -7,6 +7,7 @@ import { env } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createHealthRouter } from './routes/health.js';
+import { createMatchesRouter } from './routes/matches.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultClientDist = path.resolve(__dirname, '../../client/dist');
@@ -32,6 +33,7 @@ export function createApp(): Express {
 
   app.use('/api', createHealthRouter());
   app.use('/api/auth', createAuthRouter());
+  app.use('/api/matches', createMatchesRouter());
 
   // 404 for unknown API routes before SPA fallback
   app.use('/api', notFoundHandler);
