@@ -9,12 +9,9 @@ import type {
 import type { PredictionBucket } from '../models/Prediction.js';
 
 export const PREDICTION_BUCKETS: readonly PredictionBucket[] = [
-  '0-3',
-  '4-6',
-  '7-9',
-  '10-12',
-  '13-15',
-  '16+',
+  '0-5',
+  '6-10',
+  '11+',
 ] as const;
 
 export const DEMO_TEAMS: { a: TeamInfo; b: TeamInfo } = {
@@ -129,12 +126,9 @@ export function getOverNumber(legalBallsBeforeBall: number): number {
 }
 
 export function getBucketForRuns(runs: number): PredictionBucket {
-  if (runs <= 3) return '0-3';
-  if (runs <= 6) return '4-6';
-  if (runs <= 9) return '7-9';
-  if (runs <= 12) return '10-12';
-  if (runs <= 15) return '13-15';
-  return '16+';
+  if (runs <= 5) return '0-5';
+  if (runs <= 10) return '6-10';
+  return '11+';
 }
 
 export function scorePredictionBucket(

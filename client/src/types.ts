@@ -124,15 +124,12 @@ export interface BallEvent {
   matchState?: MatchState;
 }
 
-export type PredictionBucket = '0-3' | '4-6' | '7-9' | '10-12' | '13-15' | '16+';
+export type PredictionBucket = '0-5' | '6-10' | '11+';
 
 export const PREDICTION_BUCKETS: readonly PredictionBucket[] = [
-  '0-3',
-  '4-6',
-  '7-9',
-  '10-12',
-  '13-15',
-  '16+',
+  '0-5',
+  '6-10',
+  '11+',
 ] as const;
 
 export interface PredictionRecord {

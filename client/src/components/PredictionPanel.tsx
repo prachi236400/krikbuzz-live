@@ -26,7 +26,7 @@ export function PredictionPanel({
 }: PredictionPanelProps) {
   const [innings, setInnings] = useState<1 | 2>(1);
   const [over, setOver] = useState<number>(2);
-  const [bucket, setBucket] = useState<PredictionBucket>('7-9');
+  const [bucket, setBucket] = useState<PredictionBucket>('6-10');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);

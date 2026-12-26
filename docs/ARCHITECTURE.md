@@ -91,7 +91,7 @@ Every ball frame conforms to:
 - **1-indexed overs:** Over `1` corresponds to legal balls `0.1–0.6`, Over `2` to `1.1–1.6`, etc.
 - **Locking:** Over `N` locks immediately when its first delivery is bowled (checked via both `legalBalls > (N - 1) * 6` and `Ball.exists({ cycle, innings, over })` so even a wide at `0.0` locks over `1`).
 - **Scoring:** Triggered automatically when an over ends (6th legal ball or innings ends mid-over). Atomic `findOneAndUpdate({ _id, status: 'pending' })` prevents double-scoring.
-  - Ordered buckets: `['0-3', '4-6', '7-9', '10-12', '13-15', '16+']`
+  - Ordered buckets: `['0-5', '6-10', '11+']`
   - `|predIdx - actualIdx| === 0` → **10 pts**
   - `|predIdx - actualIdx| === 1` → **3 pts**
   - Otherwise → **0 pts**

@@ -126,21 +126,25 @@ describe('cricketEngine pure calculations', () => {
     assert.deepEqual(winBall.completedOver, { cycle: 1, innings: 2, over: 1 });
   });
 
-  it('maps buckets, scores predictions (10 exact / 3 adjacent / 0 miss), and locks overs', () => {
-    assert.equal(getBucketForRuns(0), '0-3');
-    assert.equal(getBucketForRuns(3), '0-3');
-    assert.equal(getBucketForRuns(4), '4-6');
-    assert.equal(getBucketForRuns(6), '4-6');
-    assert.equal(getBucketForRuns(9), '7-9');
-    assert.equal(getBucketForRuns(12), '10-12');
-    assert.equal(getBucketForRuns(15), '13-15');
-    assert.equal(getBucketForRuns(24), '16+');
+  it('maps buckets (0-5, 6-10, 11+), scores predictions (10 exact / 3 adjacent / 0 miss), and locks overs', () => {
+    assert.equal(getBucketForRuns(0), '0-5');
+    assert.equal(getBucketForRuns(5), '0-5');
+    assert.equal(getBucketForRuns(6), '6-10');
+    assert.equal(getBucketForRuns(10), '6-10');
+    assert.equal(getBucketForRuns(11), '11+');
+    assert.equal(getBucketForRuns(24), '11+');
 
-    assert.deepEqual(scorePredictionBucket('7-9', '7-9'), { points: 10, outcome: 'exact' });
-    assert.deepEqual(scorePredictionBucket('4-6', '7-9'), { points: 3, outcome: 'adjacent' });
-    assert.deepEqual(scorePredictionBucket('10-12', '7-9'), { points: 3, outcome: 'adjacent' });
-    assert.deepEqual(scorePredictionBucket('0-3', '7-9'), { points: 0, outcome: 'miss' });
-    assert.deepEqual(scorePredictionBucket('16+', '10-12'), { points: 0, outcome: 'miss' });
+    assert.deepEqual(scorePredictionBucket('0-5', '0-5'), { points: 10, outcome: 'exact' });
+    assert.deepEqual(scorePredictionBucket('6-10', '6-10'), { points: 10, outcome: 'exact' });
+    assert.deepEqual(scorePredictionBucket('11+', '11+'), { points: 10, outcome: 'exact' });
+
+    assert.deepEqual(scorePredictionBucket('0-5', '6-10'), { points: 3, outcome: 'adjacent' });
+    assert.deepEqual(scorePredictionBucket('6-10', '0-5'), { points: 3, outcome: 'adjacent' });
+    assert.deepEqual(scorePredictionBucket('6-10', '11+'), { points: 3, outcome: 'adjacent' });
+    assert.deepEqual(scorePredictionBucket('11+', '6-10'), { points: 3, outcome: 'adjacent' });
+
+    assert.deepEqual(scorePredictionBucket('0-5', '11+'), { points: 0, outcome: 'miss' });
+    assert.deepEqual(scorePredictionBucket('11+', '0-5'), { points: 0, outcome: 'miss' });
 
     // Over locking: over N locks as soon as its first delivery is bowled (including extras)
     assert.equal(isOverLocked(1, 0, 1, 1, false), false); // Before ball 0.1

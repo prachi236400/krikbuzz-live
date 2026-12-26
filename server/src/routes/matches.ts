@@ -37,7 +37,7 @@ const simulateSchema = z
 const predictionSchema = z.object({
   innings: z.union([z.literal(1), z.literal(2)]),
   over: z.number().int().min(1).max(20),
-  bucket: z.enum(['0-3', '4-6', '7-9', '10-12', '13-15', '16+']),
+  bucket: z.enum(['0-5', '6-10', '11+']),
 });
 
 const chatSchema = z.object({

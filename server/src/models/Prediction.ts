@@ -1,6 +1,6 @@
 import mongoose, { Schema, type Document } from 'mongoose';
 
-export type PredictionBucket = '0-3' | '4-6' | '7-9' | '10-12' | '13-15' | '16+';
+export type PredictionBucket = '0-5' | '6-10' | '11+';
 export type PredictionStatus = 'pending' | 'scored';
 
 export interface IPrediction extends Document {
@@ -30,14 +30,14 @@ const predictionSchema = new Schema<IPrediction>(
     over: { type: Number, required: true, min: 1 },
     bucket: {
       type: String,
-      enum: ['0-3', '4-6', '7-9', '10-12', '13-15', '16+'],
+      enum: ['0-5', '6-10', '11+'],
       required: true,
     },
     status: { type: String, enum: ['pending', 'scored'], default: 'pending', required: true },
     actualRuns: { type: Number, default: null },
     actualBucket: {
       type: String,
-      enum: ['0-3', '4-6', '7-9', '10-12', '13-15', '16+', null],
+      enum: ['0-5', '6-10', '11+', null],
       default: null,
     },
     points: { type: Number, required: true, default: 0 },
