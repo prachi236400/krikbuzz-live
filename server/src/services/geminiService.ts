@@ -4,33 +4,79 @@ import type { buildMatchContextForAI, serializeBall } from './matchService.js';
 export type BallForCommentary = ReturnType<typeof serializeBall>;
 export type MatchAIContext = Awaited<ReturnType<typeof buildMatchContextForAI>>;
 
+export type GeminiFailureReason =
+  | 'unconfigured'
+  | 'rate_limited'
+  | 'timeout'
+  | 'api_error'
+  | 'invalid_response';
+
+interface GeminiCallResult {
+  text: string | null;
+  failureReason?: GeminiFailureReason;
+}
+
 export interface ModerationResult {
   allowed: boolean;
   reason: string | null;
   source: 'rule' | 'gemini' | 'fallback';
+  degradedReason?: GeminiFailureReason;
+}
+
+export interface CommentaryResult {
+  text: string;
+  source: 'gemini' | 'fallback';
+  degradedReason?: GeminiFailureReason;
 }
 
 export interface AskMatchResult {
   answer: string;
   refused: boolean;
   source: 'gemini' | 'fallback';
+  degradedReason?: GeminiFailureReason;
 }
 
-const GEMINI_TIMEOUT_MS = 8000;
+export interface GeminiCallOptions {
+  apiKey?: string;
+  model?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
 
-async function callGemini(systemInstruction: string, userPrompt: string): Promise<string | null> {
-  if (!env.GEMINI_API_KEY) {
-    return null;
+const DEFAULT_GEMINI_TIMEOUT_MS = 8000;
+
+function sanitizeSingleLine(text: string, maxLength = 220): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLength) return collapsed;
+  return `${collapsed.slice(0, maxLength - 3).trimEnd()}...`;
+}
+
+async function callGemini(
+  systemInstruction: string,
+  userPrompt: string,
+  options: GeminiCallOptions = {}
+): Promise<GeminiCallResult> {
+  const apiKey = options.apiKey ?? env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return { text: null, failureReason: 'unconfigured' };
   }
 
+  const model = options.model ?? env.GEMINI_MODEL;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
+  const fetchFn = options.fetchImpl ?? fetch;
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-    const response = await fetch(endpoint, {
+    // Keep GEMINI_API_KEY strictly in the x-goog-api-key header (never in query URLs or logs)
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const response = await fetchFn(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       signal: controller.signal,
       body: JSON.stringify({
         system_instruction: {
@@ -49,8 +95,14 @@ async function callGemini(systemInstruction: string, userPrompt: string): Promis
       }),
     });
 
+    if (response.status === 429) {
+      console.warn('Gemini API rate limit hit (HTTP 429); using grounded fallback.');
+      return { text: null, failureReason: 'rate_limited' };
+    }
+
     if (!response.ok) {
-      return null;
+      console.warn(`Gemini API error (HTTP ${response.status}); using grounded fallback.`);
+      return { text: null, failureReason: 'api_error' };
     }
 
     const data = (await response.json()) as {
@@ -62,9 +114,17 @@ async function callGemini(systemInstruction: string, userPrompt: string): Promis
     };
 
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    return text && text.length > 0 ? text : null;
-  } catch {
-    return null;
+    if (!text) {
+      return { text: null, failureReason: 'invalid_response' };
+    }
+    return { text };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      console.warn(`Gemini API request timed out after ${timeoutMs}ms; using grounded fallback.`);
+      return { text: null, failureReason: 'timeout' };
+    }
+    console.warn('Gemini API request failed; using grounded fallback.');
+    return { text: null, failureReason: 'api_error' };
   } finally {
     clearTimeout(timeout);
   }
@@ -79,7 +139,11 @@ const BLOCKED_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
   { regex: /\byou\s+(are|r)\s+(trash|garbage|pathetic|worthless|scum)\b/i, reason: 'Targeted harassment is not allowed.' },
 ];
 
-export async function moderateChatMessage(text: string): Promise<ModerationResult> {
+export async function moderateChatMessage(
+  text: string,
+  options?: GeminiCallOptions
+): Promise<ModerationResult> {
+  // Guardrail layer 1: deterministic fast-block before any external API call
   for (const pattern of BLOCKED_PATTERNS) {
     if (pattern.regex.test(text)) {
       return {
@@ -90,19 +154,21 @@ export async function moderateChatMessage(text: string): Promise<ModerationResul
     }
   }
 
-  const aiResponse = await callGemini(
+  // Guardrail layer 2: Gemini structured JSON moderation
+  const ai = await callGemini(
     [
       'You are a strict chat moderator for a live cricket fan chat.',
       'Allow normal cricket banter, excitement, and mild sports criticism of shots or tactics.',
       'Block hate speech, slurs, profanity, harassment, personal insults, threats, sexual abuse, or spam.',
       'Respond ONLY with raw JSON: {"allowed": true, "reason": null} or {"allowed": false, "reason": "short explanation"}.',
     ].join(' '),
-    `Message: ${JSON.stringify(text)}`
+    `Message: ${JSON.stringify(text)}`,
+    options
   );
 
-  if (aiResponse) {
+  if (ai.text) {
     try {
-      const cleaned = aiResponse.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      const cleaned = ai.text.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
       const parsed = JSON.parse(cleaned) as { allowed?: unknown; reason?: unknown };
       if (typeof parsed.allowed === 'boolean') {
         return {
@@ -116,8 +182,19 @@ export async function moderateChatMessage(text: string): Promise<ModerationResul
           source: 'gemini',
         };
       }
+      return {
+        allowed: true,
+        reason: null,
+        source: 'fallback',
+        degradedReason: 'invalid_response',
+      };
     } catch {
-      // Fall through cleanly if model returned unparseable output
+      return {
+        allowed: true,
+        reason: null,
+        source: 'fallback',
+        degradedReason: 'invalid_response',
+      };
     }
   }
 
@@ -125,6 +202,7 @@ export async function moderateChatMessage(text: string): Promise<ModerationResul
     allowed: true,
     reason: null,
     source: 'fallback',
+    degradedReason: ai.failureReason,
   };
 }
 
@@ -158,9 +236,10 @@ function buildFallbackCommentary(ball: BallForCommentary): string {
 }
 
 export async function generateBallCommentary(
-  ball: BallForCommentary
-): Promise<{ text: string; source: 'gemini' | 'fallback' }> {
-  // Strictly pass ONLY this single ball's own structured data
+  ball: BallForCommentary,
+  options?: GeminiCallOptions
+): Promise<CommentaryResult> {
+  // Guardrail: strictly isolate prompt input to ONLY this single delivery's own fields
   const ballOnlyData = {
     innings: ball.innings,
     over: ball.over,
@@ -177,21 +256,26 @@ export async function generateBallCommentary(
     eventType: ball.eventType,
   };
 
-  const aiText = await callGemini(
+  const ai = await callGemini(
     [
       'You are a concise cricket ball-by-ball commentator.',
       'Describe ONLY the single delivery provided in JSON.',
       'Do not mention any match totals, previous balls, career stats, venue, or external facts.',
-      'Write 1 crisp sentence (max 22 words).',
+      'Write strictly ONE line (max 22 words), no line breaks.',
     ].join(' '),
-    `Ball data: ${JSON.stringify(ballOnlyData)}`
+    `Ball data: ${JSON.stringify(ballOnlyData)}`,
+    options
   );
 
-  if (aiText) {
-    return { text: aiText, source: 'gemini' };
+  if (ai.text) {
+    return { text: sanitizeSingleLine(ai.text), source: 'gemini' };
   }
 
-  return { text: buildFallbackCommentary(ball), source: 'fallback' };
+  return {
+    text: sanitizeSingleLine(buildFallbackCommentary(ball)),
+    source: 'fallback',
+    degradedReason: ai.failureReason,
+  };
 }
 
 const UNANSWERABLE_TOPICS =
@@ -310,9 +394,20 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
 
 export async function askTheMatch(
   context: MatchAIContext,
-  question: string
+  question: string,
+  options?: GeminiCallOptions
 ): Promise<AskMatchResult> {
-  const aiText = await callGemini(
+  // Fast refusal on clearly unanswerable topics before spending Gemini quota
+  if (UNANSWERABLE_TOPICS.test(question)) {
+    return {
+      answer:
+        "I can't answer that because the stored match data does not contain that information. Ask about the score, overs, run rate, wickets, extras, top batters, top bowlers, or recent deliveries.",
+      refused: true,
+      source: 'fallback',
+    };
+  }
+
+  const ai = await callGemini(
     [
       'You are Ask the Match, a strictly grounded cricket stats assistant.',
       'Answer using ONLY the JSON match data provided below.',
@@ -320,23 +415,28 @@ export async function askTheMatch(
       'If the stored match data cannot directly answer the question, start your reply with "REFUSAL:" and explicitly state that the stored match data does not contain that information.',
       'Keep answers concise (1-3 sentences).',
     ].join(' '),
-    `Stored match data:\n${JSON.stringify(context)}\n\nQuestion: ${question}`
+    `Stored match data:\n${JSON.stringify(context)}\n\nQuestion: ${question}`,
+    options
   );
 
-  if (aiText) {
-    if (aiText.toUpperCase().startsWith('REFUSAL:')) {
+  if (ai.text) {
+    if (ai.text.toUpperCase().startsWith('REFUSAL:')) {
       return {
-        answer: aiText.replace(/^REFUSAL:\s*/i, '').trim(),
+        answer: ai.text.replace(/^REFUSAL:\s*/i, '').trim(),
         refused: true,
         source: 'gemini',
       };
     }
     return {
-      answer: aiText,
+      answer: ai.text,
       refused: false,
       source: 'gemini',
     };
   }
 
-  return answerFromContextFallback(context, question);
+  const fallback = answerFromContextFallback(context, question);
+  return {
+    ...fallback,
+    degradedReason: ai.failureReason,
+  };
 }
