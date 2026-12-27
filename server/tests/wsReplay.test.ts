@@ -460,4 +460,23 @@ describe('WebSocket gapless replay and live delivery', () => {
       await stopTestServer(server, wsHub);
     }
   });
+
+  it('keeps local WebSocket delivery working while configured Redis is unavailable', async () => {
+    const { server, wsHub, port } = await startTestServer({
+      redisUrl: 'redis://127.0.0.1:1',
+    });
+    let client: RecordedClient | undefined;
+    try {
+      client = await openClient(port, MATCH_ID, 0);
+      await client.waitForMessage((message) => message.type === 'replay_complete');
+      await generateNextBall(MATCH_ID, { runsOffBat: 2 });
+      await client.waitForBallCount(1);
+
+      assert.equal(wsHub.isRedisReady(), false);
+      assertStrictBallContractAndSequence(client.balls, 1, 1);
+    } finally {
+      if (client) await client.close();
+      await stopTestServer(server, wsHub);
+    }
+  });
 });

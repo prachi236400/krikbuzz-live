@@ -1,7 +1,7 @@
 import mongoose, { Schema, type Document } from 'mongoose';
 
 export type PredictionBucket = '0-5' | '6-10' | '11+';
-export type PredictionStatus = 'pending' | 'scored';
+export type PredictionStatus = 'pending' | 'scored' | 'void';
 
 export interface IPrediction extends Document {
   matchId: string;
@@ -33,7 +33,7 @@ const predictionSchema = new Schema<IPrediction>(
       enum: ['0-5', '6-10', '11+'],
       required: true,
     },
-    status: { type: String, enum: ['pending', 'scored'], default: 'pending', required: true },
+    status: { type: String, enum: ['pending', 'scored', 'void'], default: 'pending', required: true },
     actualRuns: { type: Number, default: null },
     actualBucket: {
       type: String,

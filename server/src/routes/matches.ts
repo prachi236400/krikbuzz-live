@@ -6,6 +6,7 @@ import { createChatRateLimiter } from '../middleware/rateLimit.js';
 import { validateBody } from '../middleware/validate.js';
 import { ChatMessage } from '../models/ChatMessage.js';
 import { askTheMatch, moderateChatMessage } from '../services/geminiService.js';
+import { listInningsSummaries } from '../services/inningsSummaryService.js';
 import {
   buildMatchContextForAI,
   generateNextBall,
@@ -22,6 +23,7 @@ import {
 
 export interface MatchesRouterDeps {
   onChatMessage?: (matchId: string, message: Record<string, unknown>) => void;
+  moderateChatMessage?: typeof moderateChatMessage;
 }
 
 const simulateSchema = z
@@ -106,6 +108,17 @@ export function createMatchesRouter(deps: MatchesRouterDeps = {}): Router {
     }
   });
 
+  router.get('/:id/innings-summaries', async (req, res, next) => {
+    try {
+      const matchId = req.params.id as string;
+      await getMatchOrThrow(matchId);
+      const summaries = await listInningsSummaries(matchId);
+      res.status(200).json({ matchId, summaries });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Predictions (fan/admin authenticated)
   router.get('/:id/predictions', requireAuth, async (req, res, next) => {
     try {
@@ -180,7 +193,15 @@ export function createMatchesRouter(deps: MatchesRouterDeps = {}): Router {
         await getMatchOrThrow(matchId);
         const { text } = req.body as z.infer<typeof chatSchema>;
 
-        const moderation = await moderateChatMessage(text);
+        const moderation = await (deps.moderateChatMessage ?? moderateChatMessage)(text);
+        if (moderation.degradedReason && moderation.degradedReason !== 'unconfigured') {
+          throw new HttpError(
+            503,
+            'Chat moderation is temporarily unavailable. Please try again shortly.',
+            'MODERATION_UNAVAILABLE',
+            { source: moderation.source, reason: moderation.degradedReason }
+          );
+        }
         if (!moderation.allowed) {
           throw new HttpError(
             422,

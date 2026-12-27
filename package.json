@@ -2,6 +2,9 @@
   "name": "krikbuzz-live",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "description": "Krikbuzz Live - Full-stack real-time cricket match centre",
   "scripts": {
     "install:all": "npm --prefix server install && npm --prefix client install",
@@ -10,8 +13,11 @@
     "build": "npm --prefix client run build && npm --prefix server run build",
     "build:client": "npm --prefix client run build",
     "build:server": "npm --prefix server run build",
+    "render:build": "npm ci --prefix server && npm --prefix server run build",
+    "render:start": "npm --prefix server run start",
     "start": "npm --prefix server run start",
     "seed": "npm --prefix server run seed",
+    "test:ws-load": "npm --prefix server run test:ws-load",
     "test": "npm --prefix server run test"
   }
 }

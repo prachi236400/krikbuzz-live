@@ -1,13 +1,18 @@
 import { env } from '../config/env.js';
 import { HttpError } from '../middleware/errorHandler.js';
 import { Ball, type IBall } from '../models/Ball.js';
-import { Match, type IMatch } from '../models/Match.js';
+import {
+  Match,
+  type IMatch,
+  type PendingBallTransition,
+} from '../models/Match.js';
 import {
   applyBallOutcome,
   createInitialInningsState,
   DEMO_TEAMS,
   generateRandomOutcome,
   getOverNumber,
+  type AppliedBallResult,
   type BallOutcomeInput,
 } from './cricketEngine.js';
 
@@ -122,7 +127,7 @@ export async function ensureDemoMatch(matchId: string = env.DEMO_MATCH_ID): Prom
         lastBallAt: null,
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: 'after' }
   );
 
   return created!;
@@ -160,10 +165,13 @@ export interface SimulateBallResult {
 
 export interface SimulatorHooks {
   onBallCreated?: (payload: BallBroadcastPayload) => void;
+  onBallPersistedBeforeMatchCommit?: (matchId: string, seq: number) => void;
+  onWicketPersisted?: (matchId: string, seq: number) => void;
   onOverCompleted?: (
     matchId: string,
     completedOver: { cycle: number; innings: 1 | 2; over: number }
   ) => Promise<void>;
+  onInningsEnded?: (matchId: string, cycle: number, innings: 1 | 2) => void;
   onCommentaryRequested?: (ball: ReturnType<typeof serializeBall>) => void;
 }
 
@@ -182,19 +190,215 @@ async function withMatchLock<T>(matchId: string, fn: () => Promise<T>): Promise<
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });
-  matchLocks.set(
-    matchId,
-    previous.then(() => current)
-  );
+  const queued = previous.then(() => current);
+  matchLocks.set(matchId, queued);
   await previous;
   try {
     return await fn();
   } finally {
     release();
-    if (matchLocks.get(matchId) === current) {
+    if (matchLocks.get(matchId) === queued) {
       matchLocks.delete(matchId);
     }
   }
+}
+
+interface CompletedBallTransition {
+  committed: boolean;
+  ball: IBall;
+  match: IMatch;
+  applied: AppliedBallResult;
+  completedCycle: number;
+  completedInnings: 1 | 2;
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 11000
+  );
+}
+
+function getAppliedTransition(
+  match: IMatch,
+  transition: PendingBallTransition
+): {
+  applied: AppliedBallResult;
+  completedCycle: number;
+  completedInnings: 1 | 2;
+} {
+const plainMatch = match.toObject();
+  if (
+  plainMatch.nextSeq !== transition.seq ||
+  plainMatch.cycle !== transition.cycle ||
+  plainMatch.currentInnings !== transition.innings ||
+  plainMatch.status !== transition.status
+  ) {
+    throw new Error(`Pending ball transition does not match the stored match state for '${match.matchId}'.`);
+  }
+
+  const workingState = {
+  maxOvers: plainMatch.maxOvers,
+  teams: plainMatch.teams,
+  cycle: plainMatch.cycle,
+  currentInnings: plainMatch.currentInnings,
+  target: plainMatch.target,
+  firstInningsSummary: plainMatch.firstInningsSummary,
+  inningsState: plainMatch.inningsState,
+  };
+if (plainMatch.status === 'completed') {
+    workingState.cycle += 1;
+    workingState.currentInnings = 1;
+    workingState.target = null;
+    workingState.firstInningsSummary = null;
+  workingState.inningsState = createInitialInningsState(plainMatch.teams.a, plainMatch.teams.b);
+  }
+
+  const completedCycle = workingState.cycle;
+  const completedInnings = workingState.currentInnings;
+  const applied = applyBallOutcome(workingState, transition.outcome);
+  return { applied, completedCycle, completedInnings };
+}
+
+function assertPersistedBallMatches(
+  ball: IBall,
+  expected: ReturnType<typeof applyBallOutcome>['ball'],
+  cycle: number
+): void {
+  const scalarFields = [
+    'innings',
+    'over',
+    'ballInOver',
+    'ballLabel',
+    'battingTeam',
+    'bowlingTeam',
+    'batter',
+    'bowler',
+    'runsOffBat',
+    'extras',
+    'extraType',
+    'totalRuns',
+    'isLegal',
+    'isWicket',
+    'dismissal',
+    'eventType',
+  ] as const;
+  if (ball.cycle !== cycle || scalarFields.some((field) => ball[field] !== expected[field])) {
+    throw new Error(`Stored ball conflicts with pending transition ${ball.matchId}:${ball.seq}.`);
+  }
+  for (const key of ['runs', 'wickets', 'legalBalls', 'overs', 'runRate'] as const) {
+    if (ball.inningsScore[key] !== expected.inningsScore[key]) {
+      throw new Error(`Stored ball score conflicts with pending transition ${ball.matchId}:${ball.seq}.`);
+    }
+  }
+}
+
+async function ensureTransitionBall(
+  matchId: string,
+  transition: PendingBallTransition,
+  applied: AppliedBallResult,
+  completedCycle: number
+): Promise<IBall> {
+  let ball = await Ball.findOne({ matchId, seq: transition.seq });
+  if (!ball) {
+    try {
+      ball = await Ball.create({
+        matchId,
+        seq: transition.seq,
+        cycle: completedCycle,
+        ...applied.ball,
+        commentary: null,
+        commentaryStatus: 'pending',
+      });
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error;
+      ball = await Ball.findOne({ matchId, seq: transition.seq });
+      if (!ball) throw error;
+    }
+  }
+  assertPersistedBallMatches(ball, applied.ball, completedCycle);
+  return ball;
+}
+
+async function completePendingBallTransition(
+  matchId: string
+): Promise<CompletedBallTransition | null> {
+  const match = await Match.findOne({ matchId });
+  const transition = match?.pendingBallTransition;
+  if (!match || !transition) return null;
+
+  const { applied, completedCycle, completedInnings } = getAppliedTransition(match, transition);
+  const ball = await ensureTransitionBall(matchId, transition, applied, completedCycle);
+  activeHooks.onBallPersistedBeforeMatchCommit?.(matchId, transition.seq);
+
+  const committedMatch = await Match.findOneAndUpdate(
+    {
+      matchId,
+      nextSeq: transition.seq,
+      cycle: transition.cycle,
+      currentInnings: transition.innings,
+      status: transition.status,
+      'pendingBallTransition.seq': transition.seq,
+    },
+    {
+      $set: {
+        nextSeq: transition.seq + 1,
+        cycle: applied.nextCycle,
+        currentInnings: applied.nextInnings,
+        target: applied.nextTarget,
+        status: applied.nextStatus,
+        result: applied.nextResult,
+        firstInningsSummary: applied.nextFirstInningsSummary,
+        inningsState: applied.nextInningsState,
+        lastBallAt: ball.createdAt,
+      },
+      $unset: { pendingBallTransition: 1 },
+    },
+    { returnDocument: 'after', runValidators: true }
+  );
+
+  if (committedMatch) {
+    return { committed: true, ball, match: committedMatch, applied, completedCycle, completedInnings };
+  }
+
+  const currentMatch = await Match.findOne({ matchId });
+  if (
+    currentMatch &&
+    currentMatch.nextSeq > transition.seq &&
+    currentMatch.pendingBallTransition?.seq !== transition.seq
+  ) {
+    return { committed: false, ball, match: currentMatch, applied, completedCycle, completedInnings };
+  }
+  throw new Error(`Could not commit pending ball transition ${matchId}:${transition.seq}.`);
+}
+
+async function publishCompletedBallTransition(
+  transition: CompletedBallTransition
+): Promise<void> {
+  if (!transition.committed) return;
+  const serializedBall = serializeBall(transition.ball);
+  const serializedMatch = serializeMatch(transition.match);
+
+  activeHooks.onBallCreated?.({
+    ...serializedBall,
+    matchState: serializedMatch,
+  });
+  if (transition.ball.isWicket) {
+    activeHooks.onWicketPersisted?.(transition.ball.matchId, transition.ball.seq);
+  }
+  if (transition.applied.inningsEnded) {
+    activeHooks.onInningsEnded?.(
+      transition.ball.matchId,
+      transition.completedCycle,
+      transition.completedInnings
+    );
+  }
+  if (transition.applied.completedOver && activeHooks.onOverCompleted) {
+    await activeHooks.onOverCompleted(transition.ball.matchId, transition.applied.completedOver);
+  }
+  activeHooks.onCommentaryRequested?.(serializedBall);
 }
 
 export async function generateNextBall(
@@ -202,82 +406,67 @@ export async function generateNextBall(
   outcomeOverride?: BallOutcomeInput
 ): Promise<SimulateBallResult> {
   return withMatchLock(matchId, async () => {
-    const match = await getMatchOrThrow(matchId);
+    const recovered = await completePendingBallTransition(matchId);
+    if (recovered?.committed) await publishCompletedBallTransition(recovered);
 
-    // If previous cycle completed, roll into a fresh cycle while keeping seq monotonically increasing
-    if (match.status === 'completed') {
-      match.cycle += 1;
-      match.currentInnings = 1;
-      match.target = null;
-      match.status = 'live';
-      match.result = null;
-      match.firstInningsSummary = null;
-      match.inningsState = createInitialInningsState(match.teams.a, match.teams.b);
+    const match = await getMatchOrThrow(matchId);
+    if (match.pendingBallTransition) {
+      throw new HttpError(409, 'A delivery is already being committed for this match.', 'BALL_TRANSITION_IN_PROGRESS');
     }
 
     const seq = match.nextSeq;
     const outcome = outcomeOverride ?? generateRandomOutcome();
-    const matchPlain = match.toObject();
-    const applied = applyBallOutcome(
-      {
-        maxOvers: matchPlain.maxOvers,
-        teams: matchPlain.teams,
-        cycle: matchPlain.cycle,
-        currentInnings: matchPlain.currentInnings,
-        target: matchPlain.target,
-        firstInningsSummary: matchPlain.firstInningsSummary,
-        inningsState: matchPlain.inningsState,
-      },
-      outcome
-    );
-    const now = new Date();
-
-    const ballDoc = await Ball.create({
-      matchId: match.matchId,
+    const transition: PendingBallTransition = {
       seq,
       cycle: match.cycle,
-      ...applied.ball,
-      commentary: null,
-      commentaryStatus: 'pending',
-    });
-
-    match.nextSeq = seq + 1;
-    match.cycle = applied.nextCycle;
-    match.currentInnings = applied.nextInnings;
-    match.target = applied.nextTarget;
-    match.status = applied.nextStatus;
-    match.result = applied.nextResult;
-    match.firstInningsSummary = applied.nextFirstInningsSummary;
-    match.inningsState = applied.nextInningsState;
-    match.lastBallAt = now;
-    match.markModified('inningsState');
-    match.markModified('firstInningsSummary');
-    await match.save();
-
-    const serializedBall = serializeBall(ballDoc);
-    const serializedMatch = serializeMatch(match);
-
-    if (activeHooks.onBallCreated) {
-      activeHooks.onBallCreated({
-        ...serializedBall,
-        matchState: serializedMatch,
-      });
+      innings: match.currentInnings,
+      status: match.status,
+      outcome,
+    };
+    const reserved = await Match.findOneAndUpdate(
+      {
+        matchId,
+        nextSeq: seq,
+        cycle: transition.cycle,
+        currentInnings: transition.innings,
+        status: transition.status,
+        pendingBallTransition: null,
+      },
+      { $set: { pendingBallTransition: transition } },
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!reserved) {
+      throw new HttpError(409, 'Another delivery is already being committed for this match.', 'BALL_TRANSITION_IN_PROGRESS');
     }
 
-    if (applied.completedOver && activeHooks.onOverCompleted) {
-      await activeHooks.onOverCompleted(match.matchId, applied.completedOver);
+    const completed = await completePendingBallTransition(matchId);
+    if (!completed?.committed) {
+      throw new HttpError(409, 'Another server committed this delivery.', 'BALL_TRANSITION_ALREADY_COMMITTED');
     }
-
-    if (activeHooks.onCommentaryRequested) {
-      activeHooks.onCommentaryRequested(serializedBall);
-    }
+    await publishCompletedBallTransition(completed);
 
     return {
-      ball: serializedBall,
-      match: serializedMatch,
-      completedOver: applied.completedOver,
+      ball: serializeBall(completed.ball),
+      match: serializeMatch(completed.match),
+      completedOver: completed.applied.completedOver,
     };
   });
+}
+
+export async function recoverPendingBallTransitions(): Promise<number> {
+  const pendingMatches = await Match.find({ pendingBallTransition: { $type: 'object' } })
+    .select('matchId')
+    .lean();
+  let recoveredCount = 0;
+  for (const { matchId } of pendingMatches) {
+    await withMatchLock(matchId, async () => {
+      const completed = await completePendingBallTransition(matchId);
+      if (!completed?.committed) return;
+      await publishCompletedBallTransition(completed);
+      recoveredCount += 1;
+    });
+  }
+  return recoveredCount;
 }
 
 export async function getOverSummaryRuns(

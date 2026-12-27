@@ -1,6 +1,21 @@
 import mongoose, { Schema, type Document } from 'mongoose';
+import type { ExtraType } from './Ball.js';
 
 export type MatchStatus = 'live' | 'innings_break' | 'completed';
+
+export interface PendingBallTransition {
+  seq: number;
+  cycle: number;
+  innings: 1 | 2;
+  status: MatchStatus;
+  outcome: {
+    runsOffBat?: number;
+    extras?: number;
+    extraType?: ExtraType;
+    isWicket?: boolean;
+    dismissal?: string | null;
+  };
+}
 
 export interface TeamInfo {
   code: string;
@@ -73,6 +88,7 @@ export interface IMatch extends Document {
   currentInnings: 1 | 2;
   target: number | null;
   nextSeq: number;
+  pendingBallTransition: PendingBallTransition | null;
   result: string | null;
   firstInningsSummary: InningsSummary | null;
   inningsState: InningsState;
@@ -152,6 +168,32 @@ const inningsStateSchema = new Schema<InningsState>(
   { _id: false }
 );
 
+const pendingBallOutcomeSchema = new Schema<PendingBallTransition['outcome']>(
+  {
+    runsOffBat: { type: Number },
+    extras: { type: Number },
+    extraType: { type: String, enum: ['wd', 'nb', 'b', 'lb', null] },
+    isWicket: { type: Boolean },
+    dismissal: { type: String, default: null },
+  },
+  { _id: false }
+);
+
+const pendingBallTransitionSchema = new Schema<PendingBallTransition>(
+  {
+    seq: { type: Number, required: true },
+    cycle: { type: Number, required: true },
+    innings: { type: Number, enum: [1, 2], required: true },
+    status: {
+      type: String,
+      enum: ['live', 'innings_break', 'completed'],
+      required: true,
+    },
+    outcome: { type: pendingBallOutcomeSchema, required: true },
+  },
+  { _id: false }
+);
+
 const matchSchema = new Schema<IMatch>(
   {
     matchId: { type: String, required: true, unique: true, trim: true },
@@ -173,6 +215,7 @@ const matchSchema = new Schema<IMatch>(
     currentInnings: { type: Number, enum: [1, 2], required: true, default: 1 },
     target: { type: Number, default: null },
     nextSeq: { type: Number, required: true, default: 1 },
+    pendingBallTransition: { type: pendingBallTransitionSchema, default: null },
     result: { type: String, default: null },
     firstInningsSummary: { type: inningsSummarySchema, default: null },
     inningsState: { type: inningsStateSchema, required: true },

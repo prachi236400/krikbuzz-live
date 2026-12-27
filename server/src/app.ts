@@ -4,11 +4,13 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express, { type Express } from 'express';
 import { env } from './config/env.js';
+import { isClientOriginAllowed, parseClientOrigins } from './config/origin.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createHealthRouter } from './routes/health.js';
 import { createLeaderboardRouter } from './routes/leaderboard.js';
 import { createMatchesRouter, type MatchesRouterDeps } from './routes/matches.js';
+import { createPushRouter } from './routes/push.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultClientDist = path.resolve(__dirname, '../../client/dist');
@@ -17,11 +19,11 @@ export function createApp(deps: MatchesRouterDeps = {}): Express {
   const app = express();
   app.disable('x-powered-by');
 
-  const allowedOrigins = env.CLIENT_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+  const allowedOrigins = parseClientOrigins(env.CLIENT_ORIGIN);
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin || env.NODE_ENV !== 'production' || allowedOrigins.includes(origin)) {
+        if (isClientOriginAllowed(origin, allowedOrigins, env.NODE_ENV)) {
           callback(null, true);
           return;
         }
@@ -35,6 +37,7 @@ export function createApp(deps: MatchesRouterDeps = {}): Express {
 
   app.use('/api', createHealthRouter());
   app.use('/api/auth', createAuthRouter());
+  app.use('/api/push', createPushRouter());
   app.use('/api/matches', createMatchesRouter(deps));
   app.use('/api/leaderboard', createLeaderboardRouter());
 

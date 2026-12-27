@@ -4,12 +4,23 @@ import type {
   BallEvent,
   ChatMessageItem,
   LeaderboardEntry,
+  MatchInningsSummary,
   MatchState,
   PredictionBucket,
   PredictionRecord,
 } from '../types';
+import { buildApiUrl, getConfiguredApiBaseUrl } from './backendUrls';
 
 const TOKEN_KEY = 'krikbuzz_token';
+
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  expirationTime: number | null;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -55,7 +66,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(buildApiUrl(path, getConfiguredApiBaseUrl()), {
     ...options,
     headers,
   });
@@ -98,6 +109,11 @@ export const api = {
       `/api/matches/${encodeURIComponent(matchId)}/balls?since=${encodeURIComponent(String(since))}`
     ),
 
+  getInningsSummaries: (matchId: string) =>
+    request<{ matchId: string; summaries: MatchInningsSummary[] }>(
+      `/api/matches/${encodeURIComponent(matchId)}/innings-summaries`
+    ),
+
   getPredictions: (matchId: string) =>
     request<{ matchId: string; currentCycle: number; predictions: PredictionRecord[] }>(
       `/api/matches/${encodeURIComponent(matchId)}/predictions`
@@ -138,6 +154,27 @@ export const api = {
     request<AskResponse>(`/api/matches/${encodeURIComponent(matchId)}/ask`, {
       method: 'POST',
       body: JSON.stringify({ question }),
+    }),
+
+  getPushVapidPublicKey: () =>
+    request<{ publicKey: string }>('/api/push/vapid-public-key'),
+
+  getPushSubscriptionStatus: (endpoint: string) =>
+    request<{ enabled: boolean }>('/api/push/subscriptions/status', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+
+  savePushSubscription: (subscription: PushSubscriptionPayload) =>
+    request<{ enabled: boolean }>('/api/push/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(subscription),
+    }),
+
+  deletePushSubscription: (endpoint: string) =>
+    request<{ enabled: boolean }>('/api/push/subscriptions', {
+      method: 'DELETE',
+      body: JSON.stringify({ endpoint }),
     }),
 
   simulateBall: (

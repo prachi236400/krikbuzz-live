@@ -6,16 +6,25 @@ import { AuthModal } from './components/AuthModal';
 import { BallFeed } from './components/BallFeed';
 import { ChatPanel } from './components/ChatPanel';
 import { Header } from './components/Header';
+import { InningsSummaryPanel } from './components/InningsSummaryPanel';
 import { LeaderboardPanel } from './components/LeaderboardPanel';
 import { PredictionPanel } from './components/PredictionPanel';
+import { PushNotificationControl } from './components/PushNotificationControl';
+import { ScorecardConnectionBanner } from './components/ScorecardConnectionBanner';
 import { Scoreboard } from './components/Scoreboard';
 import { useAuth } from './context/AuthContext';
 import { api } from './lib/api';
+import { readDemoScorecardCache, writeDemoScorecardCache } from './lib/scorecardCache';
+import {
+  mergeScorecardData,
+  resolveScorecardConnectionState,
+} from './lib/scorecardState';
 import { MatchWebSocketClient } from './lib/ws';
 import type {
   BallEvent,
   ChatMessageItem,
   LeaderboardEntry,
+  MatchInningsSummary,
   MatchState,
   PredictionRecord,
   WsConnectionStatus,
@@ -28,8 +37,11 @@ type MobileTab = 'feed' | 'predict' | 'leaderboard' | 'chat' | 'ask';
 
 function MatchCentre() {
   const { user, login, signup, logout } = useAuth();
-  const [match, setMatch] = useState<MatchState | null>(null);
-  const [balls, setBalls] = useState<BallEvent[]>([]);
+  const [initialScorecardCache] = useState(readDemoScorecardCache);
+  const [match, setMatch] = useState<MatchState | null>(
+    initialScorecardCache?.match ?? null
+  );
+  const [balls, setBalls] = useState<BallEvent[]>(initialScorecardCache?.balls ?? []);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [lastScoredOver, setLastScoredOver] = useState<{
     innings: number;
@@ -39,15 +51,100 @@ function MatchCentre() {
   } | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
   const [predictions, setPredictions] = useState<PredictionRecord[]>([]);
+  const [inningsSummaries, setInningsSummaries] = useState<MatchInningsSummary[]>([]);
+  const [inningsSummariesLoading, setInningsSummariesLoading] = useState(true);
+  const [inningsSummariesError, setInningsSummariesError] = useState<string | null>(null);
+  const [predictionRefreshError, setPredictionRefreshError] = useState<string | null>(null);
+  const [predictionsRefreshing, setPredictionsRefreshing] = useState(false);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
+  const [apiHealthy, setApiHealthy] = useState(false);
   const [loadingInitial, setLoadingInitial] = useState(true);
-  const [initialError, setInitialError] = useState<string | null>(null);
   const [wsError, setWsError] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+  const [showingCachedScorecard, setShowingCachedScorecard] = useState(
+    initialScorecardCache !== null
+  );
+  const [scorecardStale, setScorecardStale] = useState(true);
+  const [scorecardLoading, setScorecardLoading] = useState(() => navigator.onLine);
+  const [scorecardUpdatedAt, setScorecardUpdatedAt] = useState<string | null>(
+    initialScorecardCache?.savedAt ?? null
+  );
+  const [scorecardError, setScorecardError] = useState<string | null>(null);
+  const [scorecardCacheError, setScorecardCacheError] = useState<string | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [sideTab, setSideTab] = useState<SideTab>('predict');
   const [mobileTab, setMobileTab] = useState<MobileTab>('feed');
 
   const wsRef = useRef<MatchWebSocketClient | null>(null);
+  const matchRef = useRef<MatchState | null>(initialScorecardCache?.match ?? null);
+  const ballsRef = useRef<BallEvent[]>(initialScorecardCache?.balls ?? []);
+  const apiHealthyRef = useRef(false);
+  const scorecardRequestRef = useRef(0);
+  const predictionRequestRef = useRef(0);
+
+  const updateApiHealth = useCallback((healthy: boolean) => {
+    apiHealthyRef.current = healthy;
+    setApiHealthy(healthy);
+  }, []);
+
+  const setScorecardData = useCallback(
+    (nextMatch: MatchState, nextBalls: BallEvent[], savedAt: string) => {
+      matchRef.current = nextMatch;
+      ballsRef.current = nextBalls;
+      setMatch(nextMatch);
+      setBalls(nextBalls);
+      setScorecardUpdatedAt(savedAt);
+      setScorecardStale(false);
+      setShowingCachedScorecard(false);
+    },
+    []
+  );
+
+  const refreshScorecard = useCallback(async () => {
+    const requestId = ++scorecardRequestRef.current;
+    setScorecardLoading(true);
+    setScorecardError(null);
+    try {
+      const matchesRes = await api.getMatches();
+      if (requestId !== scorecardRequestRef.current) return;
+
+      const freshMatch = matchesRes.matches.find((item) => item.matchId === DEMO_MATCH_ID);
+      if (!freshMatch) throw new Error('The demo match is not available from the server.');
+      const ballsRes = await api.getBalls(
+        DEMO_MATCH_ID,
+        Math.max(0, freshMatch.lastSeq - 150)
+      );
+      if (requestId !== scorecardRequestRef.current) return;
+      const freshBalls = [...ballsRes.balls]
+        .filter((ball) => ball.seq <= freshMatch.lastSeq)
+        .sort((a, b) => b.seq - a.seq)
+        .slice(0, 150);
+      const currentAndFresh = mergeScorecardData(
+        { match: matchRef.current, balls: ballsRef.current },
+        { match: freshMatch, balls: freshBalls }
+      );
+      const savedAt = new Date().toISOString();
+      setScorecardData(currentAndFresh.match, currentAndFresh.balls, savedAt);
+      updateApiHealth(true);
+      setScorecardCacheError(
+        writeDemoScorecardCache(currentAndFresh.match, currentAndFresh.balls, savedAt)
+          ? null
+          : 'This browser could not save the scorecard for offline use.'
+      );
+    } catch (err) {
+      if (requestId === scorecardRequestRef.current) {
+        updateApiHealth(false);
+        setScorecardStale(true);
+        setScorecardError(
+          err instanceof Error
+            ? `Could not refresh the scorecard: ${err.message}`
+            : 'Could not refresh the scorecard. Check your connection and try again.'
+        );
+      }
+    } finally {
+      if (requestId === scorecardRequestRef.current) setScorecardLoading(false);
+    }
+  }, [setScorecardData, updateApiHealth]);
 
   const upsertBall = useCallback((incoming: BallEvent) => {
     setBalls((prev) => {
@@ -56,11 +153,32 @@ function MatchCentre() {
       }
       const next = [incoming, ...prev];
       next.sort((a, b) => b.seq - a.seq);
-      return next.slice(0, 150);
+      const limited = next.slice(0, 150);
+      ballsRef.current = limited;
+      const currentMatch = matchRef.current;
+      const nextMatch =
+        incoming.matchState &&
+        (!currentMatch || incoming.matchState.lastSeq >= currentMatch.lastSeq)
+          ? incoming.matchState
+          : currentMatch;
+      if (incoming.matchState && nextMatch === incoming.matchState) {
+        matchRef.current = incoming.matchState;
+        setMatch(incoming.matchState);
+      }
+      if (nextMatch && navigator.onLine) {
+        const savedAt = new Date().toISOString();
+        setScorecardUpdatedAt(savedAt);
+        setScorecardStale(false);
+        setShowingCachedScorecard(false);
+        setScorecardError(null);
+        setScorecardCacheError(
+          writeDemoScorecardCache(nextMatch, limited, savedAt)
+            ? null
+            : 'This browser could not save the scorecard for offline use.'
+        );
+      }
+      return limited;
     });
-    if (incoming.matchState) {
-      setMatch(incoming.matchState);
-    }
   }, []);
 
   const appendChatMessage = useCallback((incoming: ChatMessageItem) => {
@@ -70,16 +188,65 @@ function MatchCentre() {
     });
   }, []);
 
+  const upsertInningsSummary = useCallback((incoming: MatchInningsSummary) => {
+    const statusRank = {
+      pending: 0,
+      generating: 1,
+      ready: 2,
+      unavailable: 2,
+      failed: 2,
+    } as const;
+    setInningsSummaries((previous) => {
+      const existingIndex = previous.findIndex(
+        (summary) =>
+          summary.matchId === incoming.matchId &&
+          summary.cycle === incoming.cycle &&
+          summary.innings === incoming.innings
+      );
+      if (existingIndex < 0) {
+        return [incoming, ...previous]
+          .sort((a, b) => b.cycle - a.cycle || b.innings - a.innings)
+          .slice(0, 8);
+      }
+      if (statusRank[previous[existingIndex].status] > statusRank[incoming.status]) {
+        return previous;
+      }
+      const updated = [...previous];
+      updated[existingIndex] = incoming;
+      return updated
+        .sort((a, b) => b.cycle - a.cycle || b.innings - a.innings)
+        .slice(0, 8);
+    });
+    setInningsSummariesError(null);
+  }, []);
+
   const refreshPredictions = useCallback(async () => {
+    const requestId = ++predictionRequestRef.current;
     if (!user) {
       setPredictions([]);
+      setPredictionRefreshError(null);
+      setPredictionsRefreshing(false);
       return;
     }
+    setPredictionsRefreshing(true);
+    setPredictionRefreshError(null);
     try {
       const res = await api.getPredictions(DEMO_MATCH_ID);
-      setPredictions(res.predictions);
-    } catch {
-      // ignore transient errors; panel keeps existing list
+      if (requestId === predictionRequestRef.current) {
+        setPredictions(res.predictions);
+      }
+    } catch (err) {
+      if (requestId === predictionRequestRef.current) {
+        setPredictionRefreshError(
+          err instanceof Error
+            ? `Could not refresh predictions: ${err.message}`
+            : 'Could not refresh predictions. Check your connection and try again.'
+        );
+      }
+    } finally {
+      if (requestId === predictionRequestRef.current) {
+        setPredictionsRefreshing(false);
+      }
     }
   }, [user]);
 
@@ -92,111 +259,222 @@ function MatchCentre() {
 
     async function bootstrap() {
       setLoadingInitial(true);
-      setInitialError(null);
-      try {
-        const [matchesRes, ballsRes, lbRes, chatRes] = await Promise.all([
-          api.getMatches(),
-          api.getBalls(DEMO_MATCH_ID, 0),
-          api.getLeaderboard(DEMO_MATCH_ID),
-          api.getChat(DEMO_MATCH_ID),
-        ]);
-
-        if (cancelled) return;
-
-        const demoMatch =
-          matchesRes.matches.find((m) => m.matchId === DEMO_MATCH_ID) ??
-          matchesRes.matches[0] ??
-          null;
-        setMatch(demoMatch);
-
-        const initialBalls = [...ballsRes.balls].sort((a, b) => b.seq - a.seq);
-        setBalls(initialBalls.slice(0, 150));
-        const maxSeq = initialBalls.length > 0 ? initialBalls[0].seq : 0;
-
-        setLeaderboard(lbRes.leaderboard);
-        setChatMessages(chatRes.messages);
-        setLoadingInitial(false);
-
-        const client = new MatchWebSocketClient(DEMO_MATCH_ID, maxSeq, {
-          onStatusChange: (status) => {
-            if (!cancelled) setWsStatus(status);
-          },
-          onSnapshot: (snapshot) => {
-            if (!cancelled) setMatch(snapshot);
-          },
-          onBall: (ball) => {
-            if (!cancelled) upsertBall(ball);
-          },
-          onCommentary: ({ seq, commentary, status }) => {
-            if (cancelled) return;
-            setBalls((prev) =>
-              prev.map((b) =>
-                b.seq === seq
-                  ? {
-                      ...b,
-                      commentary: commentary || b.commentary,
-                      commentaryStatus: status === 'ready' ? 'ready' : 'failed',
-                    }
-                  : b
-              )
+      setInningsSummariesLoading(true);
+      void api
+        .getInningsSummaries(DEMO_MATCH_ID)
+        .then(({ summaries }) => {
+          if (!cancelled) {
+            summaries.forEach(upsertInningsSummary);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setInningsSummariesError(
+              err instanceof Error
+                ? `Could not load innings summaries: ${err.message}`
+                : 'Could not load innings summaries. Check your connection and try again.'
             );
-          },
-          onChat: (msg) => {
-            if (!cancelled) appendChatMessage(msg);
-          },
-          onLeaderboard: (entries, scoredOver) => {
-            if (cancelled) return;
-            setLeaderboard(entries);
-            if (scoredOver) setLastScoredOver(scoredOver);
-            void refreshPredictions();
-          },
-          onError: (msg) => {
-            if (!cancelled) setWsError(msg);
-          },
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setInningsSummariesLoading(false);
         });
-        wsRef.current = client;
-        client.start();
-      } catch (err) {
-        if (!cancelled) {
-          setInitialError(err instanceof Error ? err.message : 'Failed to load match centre.');
-          setLoadingInitial(false);
-          setWsStatus('offline');
+
+      if (navigator.onLine) {
+        void refreshScorecard();
+      } else {
+        setScorecardLoading(false);
+        if (!initialScorecardCache) {
+          setScorecardError('You are offline and no saved scorecard is available on this device.');
         }
       }
+      if (cancelled) return;
+
+      const maxSeq = matchRef.current?.lastSeq ?? ballsRef.current[0]?.seq ?? 0;
+      const client = new MatchWebSocketClient(DEMO_MATCH_ID, maxSeq, {
+        onStatusChange: (status) => {
+          if (cancelled) return;
+          setWsStatus(status);
+          if (status === 'offline' || status === 'connecting' || status === 'reconnecting' || status === 'replaying') {
+            setScorecardStale(true);
+          }
+          if (status === 'live') {
+            setWsError(null);
+          }
+          if (
+            status === 'live' &&
+            navigator.onLine &&
+            apiHealthyRef.current &&
+            matchRef.current
+          ) {
+            setScorecardStale(false);
+            setScorecardError(null);
+          }
+        },
+        onSnapshot: (snapshot) => {
+          if (cancelled) return;
+          if (matchRef.current && snapshot.lastSeq < matchRef.current.lastSeq) return;
+          const currentAndSnapshot = mergeScorecardData(
+            { match: matchRef.current, balls: ballsRef.current },
+            { match: snapshot, balls: [] }
+          );
+          matchRef.current = currentAndSnapshot.match;
+          ballsRef.current = currentAndSnapshot.balls;
+          setMatch(currentAndSnapshot.match);
+          setBalls(currentAndSnapshot.balls);
+          setShowingCachedScorecard(false);
+          setScorecardStale(false);
+          if (navigator.onLine) {
+            const savedAt = new Date().toISOString();
+            setScorecardUpdatedAt(savedAt);
+            setScorecardCacheError(
+              writeDemoScorecardCache(
+                currentAndSnapshot.match,
+                currentAndSnapshot.balls,
+                savedAt
+              )
+                ? null
+                : 'This browser could not save the scorecard for offline use.'
+            );
+          }
+        },
+        onBall: (ball) => {
+          if (!cancelled) upsertBall(ball);
+        },
+        onCommentary: ({ seq, commentary, status }) => {
+          if (cancelled) return;
+          setBalls((prev) => {
+            const updated = prev.map((b): BallEvent =>
+              b.seq === seq
+                ? {
+                    ...b,
+                    commentary: commentary || b.commentary,
+                    commentaryStatus: status === 'ready' ? 'ready' : 'failed',
+                  }
+                : b
+            );
+            ballsRef.current = updated;
+            return updated;
+          });
+        },
+        onChat: (msg) => {
+          if (!cancelled) appendChatMessage(msg);
+        },
+        onLeaderboard: (entries, scoredOver) => {
+          if (cancelled) return;
+          setLeaderboard(entries);
+          if (scoredOver) setLastScoredOver(scoredOver);
+          void refreshPredictions();
+        },
+        onInningsSummary: upsertInningsSummary,
+        onError: (msg) => {
+          if (!cancelled) setWsError(msg);
+        },
+      });
+      wsRef.current = client;
+      if (navigator.onLine) client.start();
+      else setWsStatus('offline');
+
+      if (!navigator.onLine) {
+        setLoadingInitial(false);
+        return;
+      }
+
+      const [leaderboardResult, chatResult] = await Promise.allSettled([
+        api.getLeaderboard(DEMO_MATCH_ID),
+        api.getChat(DEMO_MATCH_ID),
+      ]);
+      if (cancelled) return;
+      if (leaderboardResult.status === 'fulfilled') {
+        setLeaderboard(leaderboardResult.value.leaderboard);
+      }
+      if (chatResult.status === 'fulfilled') {
+        setChatMessages(chatResult.value.messages);
+      }
+      setLoadingInitial(false);
     }
 
     void bootstrap();
 
     return () => {
       cancelled = true;
+      scorecardRequestRef.current += 1;
       wsRef.current?.stop();
       wsRef.current = null;
     };
-  }, [appendChatMessage, refreshPredictions, upsertBall]);
+  }, [
+    appendChatMessage,
+    initialScorecardCache,
+    refreshPredictions,
+    refreshScorecard,
+    updateApiHealth,
+    upsertBall,
+    upsertInningsSummary,
+  ]);
+
+  useEffect(() => {
+    const handleOffline = () => {
+      setIsOnline(false);
+      updateApiHealth(false);
+      setScorecardStale(true);
+      setScorecardLoading(false);
+      scorecardRequestRef.current += 1;
+      const cachedScorecard = readDemoScorecardCache();
+      setShowingCachedScorecard(Boolean(cachedScorecard && matchRef.current));
+      if (!cachedScorecard) {
+        setScorecardError('You are offline and no saved scorecard is available on this device.');
+      }
+      wsRef.current?.stop();
+    };
+    const handleOnline = () => {
+      if (!navigator.onLine) {
+        handleOffline();
+        return;
+      }
+      setIsOnline(true);
+      updateApiHealth(false);
+      setScorecardStale(true);
+      setScorecardError(null);
+      void refreshScorecard();
+      if (wsRef.current) {
+        wsRef.current.stop();
+        wsRef.current.start();
+      }
+      void refreshPredictions();
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    if (!navigator.onLine) handleOffline();
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [refreshPredictions, refreshScorecard, updateApiHealth]);
 
   const handlePredictionCreated = (prediction: PredictionRecord) => {
     setPredictions((prev) => [prediction, ...prev]);
+    setPredictionRefreshError(null);
   };
+
+  const connectionState = resolveScorecardConnectionState(isOnline, apiHealthy, wsStatus);
+  const headerStatus: WsConnectionStatus =
+    connectionState === 'live'
+      ? 'live'
+      : connectionState === 'offline'
+        ? 'offline'
+        : 'reconnecting';
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <Header
-        wsStatus={wsStatus}
+        wsStatus={headerStatus}
         user={user}
         onOpenAuth={() => setAuthOpen(true)}
         onLogout={logout}
       />
 
       <main className="mx-auto max-w-7xl space-y-5 px-4 py-5 sm:px-6">
-        {initialError && (
-          <div
-            role="alert"
-            className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
-          >
-            {initialError}
-          </div>
-        )}
-
         {wsError && (
           <div
             role="alert"
@@ -213,7 +491,25 @@ function MatchCentre() {
           </div>
         )}
 
+        <ScorecardConnectionBanner
+          online={isOnline}
+          apiHealthy={apiHealthy}
+          showingCachedData={showingCachedScorecard}
+          stale={scorecardStale}
+          loading={scorecardLoading}
+          hasScorecard={match !== null}
+          updatedAt={scorecardUpdatedAt}
+          error={scorecardError}
+          cacheError={scorecardCacheError}
+          wsStatus={wsStatus}
+        />
+        <PushNotificationControl userId={user?.id ?? null} />
         <Scoreboard match={match} recentBalls={balls} />
+        <InningsSummaryPanel
+          summaries={inningsSummaries}
+          loading={inningsSummariesLoading}
+          error={inningsSummariesError}
+        />
 
         {user?.role === 'admin' && <AdminPanel matchId={DEMO_MATCH_ID} />}
 
@@ -263,6 +559,9 @@ function MatchCentre() {
               predictions={predictions}
               onPredictionCreated={handlePredictionCreated}
               onOpenAuth={() => setAuthOpen(true)}
+              predictionRefreshError={predictionRefreshError}
+              predictionsRefreshing={predictionsRefreshing}
+              onRefreshPredictions={() => void refreshPredictions()}
             />
           )}
           {mobileTab === 'leaderboard' && (
@@ -336,6 +635,9 @@ function MatchCentre() {
                 predictions={predictions}
                 onPredictionCreated={handlePredictionCreated}
                 onOpenAuth={() => setAuthOpen(true)}
+                predictionRefreshError={predictionRefreshError}
+                predictionsRefreshing={predictionsRefreshing}
+                onRefreshPredictions={() => void refreshPredictions()}
               />
             )}
             {sideTab === 'leaderboard' && (

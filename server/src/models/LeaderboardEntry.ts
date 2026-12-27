@@ -8,6 +8,7 @@ export interface ILeaderboardEntry extends Document {
   exactHits: number;
   adjacentHits: number;
   totalPredictions: number;
+  settledPredictionIds: mongoose.Types.ObjectId[];
   updatedAt: Date;
 }
 
@@ -20,6 +21,7 @@ const leaderboardEntrySchema = new Schema<ILeaderboardEntry>(
     exactHits: { type: Number, required: true, default: 0 },
     adjacentHits: { type: Number, required: true, default: 0 },
     totalPredictions: { type: Number, required: true, default: 0 },
+    settledPredictionIds: { type: [Schema.Types.ObjectId], default: [] },
   },
   { timestamps: true }
 );

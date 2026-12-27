@@ -45,6 +45,41 @@ export interface InningsSummary {
   completed: boolean;
 }
 
+export interface MatchInningsSummary {
+  id: string;
+  matchId: string;
+  cycle: number;
+  innings: 1 | 2;
+  battingTeam: string;
+  bowlingTeam: string;
+  runs: number;
+  wickets: number;
+  legalBalls: number;
+  overs: string;
+  topBatter: { name: string; runs: number; balls: number } | null;
+  topBowler: {
+    name: string;
+    wickets: number;
+    runsConceded: number;
+    legalBalls: number;
+  } | null;
+  turningPoint: {
+    ballLabel: string;
+    batter: string;
+    bowler: string;
+    totalRuns: number;
+    isWicket: boolean;
+    dismissal: string | null;
+    inningsRuns: number;
+    inningsWickets: number;
+  } | null;
+  status: 'pending' | 'generating' | 'ready' | 'unavailable' | 'failed';
+  highlights: string[];
+  errorMessage: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
 export interface InningsState {
   battingTeam: string;
   bowlingTeam: string;
@@ -141,7 +176,7 @@ export interface PredictionRecord {
   innings: 1 | 2;
   over: number;
   bucket: PredictionBucket;
-  status: 'pending' | 'scored';
+  status: 'pending' | 'scored' | 'void';
   actualRuns: number | null;
   actualBucket: PredictionBucket | null;
   points: number;
@@ -175,7 +210,7 @@ export interface AskResponse {
   question: string;
   answer: string;
   refused: boolean;
-  source: 'gemini' | 'fallback';
+  source: 'database';
   groundedOn: {
     cycle: number;
     innings: 1 | 2;

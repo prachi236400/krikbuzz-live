@@ -17,6 +17,9 @@ interface PredictionPanelProps {
   predictions: PredictionRecord[];
   onPredictionCreated: (prediction: PredictionRecord) => void;
   onOpenAuth: () => void;
+  predictionRefreshError: string | null;
+  predictionsRefreshing: boolean;
+  onRefreshPredictions: () => void;
 }
 
 export function PredictionPanel({
@@ -26,6 +29,9 @@ export function PredictionPanel({
   predictions,
   onPredictionCreated,
   onOpenAuth,
+  predictionRefreshError,
+  predictionsRefreshing,
+  onRefreshPredictions,
 }: PredictionPanelProps) {
   const [innings, setInnings] = useState<1 | 2>(1);
   const [over, setOver] = useState<number>(2);
@@ -97,10 +103,6 @@ export function PredictionPanel({
       setSubmitting(false);
     }
   };
-
-  const currentCyclePredictions = match
-    ? predictions.filter((p) => p.cycle === match.cycle)
-    : predictions;
 
   return (
     <div className="space-y-4">
@@ -220,20 +222,49 @@ export function PredictionPanel({
       {user && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/70">
           <div className="border-b border-slate-800 px-4 py-3">
-            <h3 className="font-display text-sm font-bold text-white">Your Predictions</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-bold text-white">Your Predictions</h3>
+              <button
+                type="button"
+                onClick={onRefreshPredictions}
+                disabled={predictionsRefreshing}
+                className="text-xs font-medium text-emerald-300 hover:text-emerald-200 disabled:cursor-wait disabled:opacity-60"
+              >
+                {predictionsRefreshing ? 'Refreshing...' : 'Refresh'}
+              </button>
+            </div>
           </div>
-          {currentCyclePredictions.length === 0 ? (
+          {predictionRefreshError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200"
+            >
+              <span>{predictionRefreshError}</span>
+              <button
+                type="button"
+                onClick={onRefreshPredictions}
+                disabled={predictionsRefreshing}
+                className="shrink-0 font-semibold underline disabled:opacity-60"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {predictions.length === 0 ? (
             <p className="px-4 py-6 text-center text-xs text-slate-400">
-              No predictions in this cycle yet.
+              No predictions yet.
             </p>
           ) : (
             <ul className="max-h-60 divide-y divide-slate-800/70 overflow-y-auto text-xs">
-              {currentCyclePredictions.map((pred) => (
+              {predictions.map((pred) => (
                 <li key={pred.id} className="flex items-center justify-between gap-2 px-4 py-2.5">
                   <div>
                     <span className="font-semibold text-slate-100">
                       Inn {pred.innings} • Ov {pred.over}
                     </span>
+                    {match && pred.cycle !== match.cycle && (
+                      <span className="ml-1.5 text-slate-500">Cycle {pred.cycle}</span>
+                    )}
                     <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 tabular-nums text-slate-300">
                       Pick: {pred.bucket}
                     </span>
@@ -248,7 +279,11 @@ export function PredictionPanel({
                             : 'bg-slate-800 text-slate-400'
                       }`}
                     >
-                      +{pred.points} pts ({pred.actualRuns}r)
+                      Scored • +{pred.points} pts ({pred.actualRuns} runs)
+                    </span>
+                  ) : pred.status === 'void' ? (
+                    <span className="rounded-full bg-slate-700/70 px-2 py-0.5 font-semibold text-slate-300">
+                      Void • 0 pts
                     </span>
                   ) : (
                     <span className="rounded-full bg-sky-500/15 px-2 py-0.5 font-medium text-sky-300">

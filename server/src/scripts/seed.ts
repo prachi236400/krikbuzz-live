@@ -4,7 +4,7 @@ import { seedDatabase } from '../services/seed.js';
 
 async function runSeed(): Promise<void> {
   await connectDatabase(env.MONGODB_URI);
-  console.log(`Connected to MongoDB: ${env.MONGODB_URI}`);
+  console.log('Connected to MongoDB.');
 
   const result = await seedDatabase();
   console.log(

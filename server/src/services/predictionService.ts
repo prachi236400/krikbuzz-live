@@ -3,7 +3,8 @@ import type { AuthUser } from '../middleware/auth.js';
 import { HttpError } from '../middleware/errorHandler.js';
 import { Ball } from '../models/Ball.js';
 import { LeaderboardEntry } from '../models/LeaderboardEntry.js';
-import { Prediction, type PredictionBucket } from '../models/Prediction.js';
+import { Match, type IMatch } from '../models/Match.js';
+import { Prediction, type IPrediction, type PredictionBucket } from '../models/Prediction.js';
 import {
   getBucketForRuns,
   isOverLocked,
@@ -190,76 +191,185 @@ export interface ScoredOverSummary {
   leaderboard: Awaited<ReturnType<typeof getLeaderboard>>;
 }
 
+export interface ReconciledOver {
+  cycle: number;
+  innings: 1 | 2;
+  over: number;
+  actualRuns: number;
+  actualBucket: PredictionBucket;
+  scoredCount: number;
+  voidedCount: number;
+}
+
+export interface PredictionReconciliation {
+  changedCount: number;
+  scoredCount: number;
+  voidedCount: number;
+  settledOvers: ReconciledOver[];
+  leaderboard: Awaited<ReturnType<typeof getLeaderboard>>;
+}
+
+function isInningsComplete(
+  match: IMatch | null,
+  prediction: Pick<IPrediction, 'cycle' | 'innings'>
+): boolean {
+  if (!match) return true;
+  if (match.cycle > prediction.cycle) return true;
+  if (match.cycle < prediction.cycle) return false;
+  if (match.currentInnings > prediction.innings) return true;
+  return match.status === 'completed' && match.currentInnings === prediction.innings;
+}
+
+async function applyLeaderboardScore(
+  pred: Pick<IPrediction, '_id' | 'matchId' | 'userId' | 'userName'>,
+  points: number,
+  outcome: 'exact' | 'adjacent' | 'miss'
+): Promise<void> {
+  const identity = { matchId: pred.matchId, userId: pred.userId };
+  try {
+    await LeaderboardEntry.updateOne(
+      identity,
+      { $setOnInsert: { userName: pred.userName } },
+      { upsert: true }
+    );
+  } catch (err) {
+    if (!(typeof err === 'object' && err !== null && 'code' in err && err.code === 11000)) {
+      throw err;
+    }
+  }
+
+  await LeaderboardEntry.updateOne(
+    { ...identity, settledPredictionIds: { $ne: pred._id } },
+    {
+      $addToSet: { settledPredictionIds: pred._id },
+      $set: { userName: pred.userName },
+      $inc: {
+        points,
+        exactHits: outcome === 'exact' ? 1 : 0,
+        adjacentHits: outcome === 'adjacent' ? 1 : 0,
+        totalPredictions: 1,
+      },
+    }
+  );
+}
+
+export async function reconcilePendingPredictions(
+  matchId?: string
+): Promise<PredictionReconciliation> {
+  const query = matchId ? { matchId, status: 'pending' as const } : { status: 'pending' as const };
+  const pending = await Prediction.find(query).sort({ matchId: 1, cycle: 1, innings: 1, over: 1 }).lean();
+  if (pending.length === 0) {
+    return { changedCount: 0, scoredCount: 0, voidedCount: 0, settledOvers: [], leaderboard: [] };
+  }
+
+  const matchIds = [...new Set(pending.map((pred) => pred.matchId))];
+  const matches = await Match.find({ matchId: { $in: matchIds } });
+  const matchById = new Map<string, IMatch>(matches.map((match) => [match.matchId, match]));
+  const groups = new Map<string, typeof pending>();
+
+  for (const prediction of pending) {
+    const key = `${prediction.matchId}:${prediction.cycle}:${prediction.innings}:${prediction.over}`;
+    const group = groups.get(key) ?? [];
+    group.push(prediction);
+    groups.set(key, group);
+  }
+
+  let scoredCount = 0;
+  let voidedCount = 0;
+  const settledOvers: ReconciledOver[] = [];
+
+  for (const group of groups.values()) {
+    const first = group[0];
+    const match = matchById.get(first.matchId) ?? null;
+    const balls = await Ball.find({
+      matchId: first.matchId,
+      cycle: first.cycle,
+      innings: first.innings,
+      over: first.over,
+    })
+      .select('totalRuns isLegal')
+      .lean();
+    const actualRuns = balls.reduce((total, ball) => total + ball.totalRuns, 0);
+    const inningsComplete = isInningsComplete(match, first);
+    const overComplete = balls.filter((ball) => ball.isLegal).length >= 6;
+
+    if (!overComplete && !inningsComplete) continue;
+
+    if (balls.length === 0) {
+      let groupVoidedCount = 0;
+      for (const pred of group) {
+        const voided = await Prediction.findOneAndUpdate(
+          { _id: pred._id, status: 'pending' },
+          { $set: { status: 'void', points: 0, actualRuns: null, actualBucket: null, scoredAt: new Date() } }
+        );
+        if (voided) {
+          voidedCount += 1;
+          groupVoidedCount += 1;
+        }
+      }
+      settledOvers.push({
+        cycle: first.cycle,
+        innings: first.innings,
+        over: first.over,
+        actualRuns: 0,
+        actualBucket: getBucketForRuns(0),
+        scoredCount: 0,
+        voidedCount: groupVoidedCount,
+      });
+      continue;
+    }
+
+    const actualBucket = getBucketForRuns(actualRuns);
+    let groupScoredCount = 0;
+    for (const pred of group) {
+      const { points, outcome } = scorePredictionBucket(pred.bucket, actualBucket);
+      await applyLeaderboardScore(pred, points, outcome);
+      const scored = await Prediction.findOneAndUpdate(
+        { _id: pred._id, status: 'pending' },
+        { $set: { status: 'scored', actualRuns, actualBucket, points, scoredAt: new Date() } }
+      );
+      if (scored) {
+        scoredCount += 1;
+        groupScoredCount += 1;
+      }
+    }
+    settledOvers.push({
+      cycle: first.cycle,
+      innings: first.innings,
+      over: first.over,
+      actualRuns,
+      actualBucket,
+      scoredCount: groupScoredCount,
+      voidedCount: 0,
+    });
+  }
+
+  const changedCount = scoredCount + voidedCount;
+  return {
+    changedCount,
+    scoredCount,
+    voidedCount,
+    settledOvers,
+    leaderboard: changedCount > 0 && matchId ? await getLeaderboard(matchId) : [],
+  };
+}
+
+export async function getPendingPredictionMatchIds(): Promise<string[]> {
+  return Prediction.distinct('matchId', { status: 'pending' });
+}
+
 export async function scoreCompletedOver(
   matchId: string,
   cycle: number,
   innings: 1 | 2,
   over: number
 ): Promise<ScoredOverSummary> {
-  const actualRuns = await getOverSummaryRuns(matchId, cycle, innings, over);
-  const actualBucket = getBucketForRuns(actualRuns);
-
-  const pending = await Prediction.find({
-    matchId,
-    cycle,
-    innings,
-    over,
-    status: 'pending',
-  });
-
-  if (pending.length === 0) {
-    return {
-      matchId,
-      cycle,
-      innings,
-      over,
-      actualRuns,
-      actualBucket,
-      scoredCount: 0,
-      leaderboard: [],
-    };
-  }
-
-  const now = new Date();
-  let scoredCount = 0;
-
-  for (const pred of pending) {
-    const { points, outcome } = scorePredictionBucket(pred.bucket, actualBucket);
-
-    // Atomic transition from pending -> scored prevents double-scoring on retries
-    const updated = await Prediction.findOneAndUpdate(
-      { _id: pred._id, status: 'pending' },
-      {
-        $set: {
-          status: 'scored',
-          actualRuns,
-          actualBucket,
-          points,
-          scoredAt: now,
-        },
-      },
-      { new: true }
-    );
-
-    if (!updated) continue;
-
-    scoredCount += 1;
-    await LeaderboardEntry.findOneAndUpdate(
-      { matchId, userId: pred.userId },
-      {
-        $set: { userName: pred.userName },
-        $inc: {
-          points,
-          exactHits: outcome === 'exact' ? 1 : 0,
-          adjacentHits: outcome === 'adjacent' ? 1 : 0,
-          totalPredictions: 1,
-        },
-      },
-      { upsert: true, new: true }
-    );
-  }
-
-  const leaderboard = await getLeaderboard(matchId);
+  const reconciliation = await reconcilePendingPredictions(matchId);
+  const settled = reconciliation.settledOvers.find(
+    (item) => item.cycle === cycle && item.innings === innings && item.over === over
+  );
+  const actualRuns = settled?.actualRuns ?? (await getOverSummaryRuns(matchId, cycle, innings, over));
+  const actualBucket = settled?.actualBucket ?? getBucketForRuns(actualRuns);
   return {
     matchId,
     cycle,
@@ -267,7 +377,7 @@ export async function scoreCompletedOver(
     over,
     actualRuns,
     actualBucket,
-    scoredCount,
-    leaderboard,
+    scoredCount: settled?.scoredCount ?? 0,
+    leaderboard: reconciliation.leaderboard,
   };
 }

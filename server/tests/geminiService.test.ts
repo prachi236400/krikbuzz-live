@@ -3,10 +3,12 @@ import { describe, it } from 'node:test';
 import {
   askTheMatch,
   generateBallCommentary,
+  generateInningsHighlights,
   moderateChatMessage,
   type BallForCommentary,
   type MatchAIContext,
 } from '../src/services/geminiService.js';
+import type { InningsSummaryStats } from '../src/models/MatchInningsSummary.js';
 
 const sampleBall: BallForCommentary = {
   type: 'ball',
@@ -72,10 +74,35 @@ const sampleContext: MatchAIContext = {
     { name: 'Y. Chahal', team: 'BLR', legalBalls: 12, runsConceded: 14, wickets: 2 },
   ],
   overByOver: [{ innings: 1, over: 1, runs: 8, wickets: 0 }],
-  wickets: [],
+  wickets: [
+    { innings: 1, ballLabel: '2.3W', batter: 'R. Verma', bowler: 'Y. Chahal', dismissal: 'caught' },
+    { innings: 1, ballLabel: '4.1W', batter: 'S. Iyer', bowler: 'Y. Chahal', dismissal: 'bowled' },
+  ],
   recentBalls: [],
   totalBallsCurrentCycle: 30,
   totalBallsStoredAllTime: 30,
+};
+
+const inningsStats: InningsSummaryStats = {
+  innings: 1,
+  battingTeam: 'Mumbai Mavericks',
+  bowlingTeam: 'Bengaluru Blazers',
+  runs: 12,
+  wickets: 0,
+  legalBalls: 6,
+  overs: '1.0',
+  topBatter: { name: 'A. Sharma', runs: 12, balls: 6 },
+  topBowler: { name: 'V. Nair', wickets: 0, runsConceded: 12, legalBalls: 6 },
+  turningPoint: {
+    ballLabel: '1.3',
+    batter: 'A. Sharma',
+    bowler: 'V. Nair',
+    totalRuns: 6,
+    isWicket: false,
+    dismissal: null,
+    inningsRuns: 12,
+    inningsWickets: 0,
+  },
 };
 
 function mockGeminiTextResponse(text: string): typeof fetch {
@@ -89,6 +116,53 @@ function mockGeminiTextResponse(text: string): typeof fetch {
 }
 
 describe('Gemini AI service guardrails', () => {
+  it('accepts exactly three grounded innings highlights and rejects invented statistics or names', async () => {
+    const valid = await generateInningsHighlights(inningsStats, {
+      apiKey: 'test-key',
+      fetchImpl: mockGeminiTextResponse(
+        JSON.stringify({
+          scoreHighlight: 'Mumbai Mavericks closed at 12/0 in 1.0 overs.',
+          batterHighlight: 'A. Sharma scored 12 from 6 balls.',
+          turningPointHighlight:
+            'V. Nair took 0 wickets for 12 runs. Turning point at 1.3: A. Sharma scored 6, score 12/0.',
+        })
+      ),
+    });
+    assert.equal(valid.status, 'ready');
+    assert.equal(valid.highlights.length, 3);
+
+    const invented = await generateInningsHighlights(inningsStats, {
+      apiKey: 'test-key',
+      fetchImpl: mockGeminiTextResponse(
+        JSON.stringify({
+          scoreHighlight: 'Mumbai Mavericks closed at 99/0 in 1.0 overs.',
+          batterHighlight: 'R. Dhoni scored 12 from 6 balls.',
+          turningPointHighlight:
+            'V. Nair took 0 wickets for 12 runs. Turning point at 1.3: A. Sharma scored 6, score 12/0.',
+        })
+      ),
+    });
+    assert.equal(invented.status, 'failed');
+    assert.deepEqual(invented.highlights, []);
+  });
+
+  it('reports Gemini timeouts as unavailable without manufacturing summary highlights', async () => {
+    const timeout = await generateInningsHighlights(inningsStats, {
+      apiKey: 'test-key',
+      timeoutMs: 10,
+      fetchImpl: async (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
+    });
+    assert.equal(timeout.status, 'unavailable');
+    assert.deepEqual(timeout.highlights, []);
+  });
+
   it('sends API key strictly in x-goog-api-key header, sends ONLY ball data, and normalizes to one line', async () => {
     let capturedUrl = '';
     let capturedHeaders: Record<string, string> = {};
@@ -163,9 +237,64 @@ describe('Gemini AI service guardrails', () => {
     });
     assert.equal(timedOut.source, 'fallback');
     assert.equal(timedOut.degradedReason, 'timeout');
+
+    const unconfigured = await generateBallCommentary(sampleBall, { apiKey: '' });
+    assert.equal(unconfigured.source, 'fallback');
+    assert.equal(unconfigured.degradedReason, 'unconfigured');
+    assert.ok(unconfigured.text.split(/\s+/).length <= 22);
   });
 
-  it('moderates chat via deterministic rule layer and Gemini JSON classification', async () => {
+  it('exposes provider retry delay from Retry-After headers and Gemini retryInfo', async () => {
+    const headerDelay = await generateBallCommentary(sampleBall, {
+      apiKey: 'test-key',
+      fetchImpl: async () =>
+        new Response('Quota exceeded', {
+          status: 429,
+          headers: { 'Retry-After': '3' },
+        }),
+    });
+    assert.equal(headerDelay.retryAfterMs, 3000);
+
+    const bodyDelay = await generateBallCommentary(sampleBall, {
+      apiKey: 'test-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '12s' }],
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              'Content-Type': 'application/json',
+              'Retry-After': '3',
+            },
+          }
+        ),
+    });
+    assert.equal(bodyDelay.retryAfterMs, 12000);
+
+    const exhaustedQuota = await generateBallCommentary(sampleBall, {
+      apiKey: 'test-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              status: 'RESOURCE_EXHAUSTED',
+              details: [
+                { reason: 'QUOTA_EXCEEDED', retryDelay: '9s' },
+              ],
+            },
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(exhaustedQuota.degradedReason, 'rate_limited');
+    assert.equal(exhaustedQuota.retryAfterMs, 9000);
+  });
+
+  it('moderates chat via deterministic rules and Gemini JSON classification', async () => {
     let calledGemini = false;
     const trackingFetch: typeof fetch = async () => {
       calledGemini = true;
@@ -203,60 +332,75 @@ describe('Gemini AI service guardrails', () => {
     assert.equal(calledGemini, true);
   });
 
-  it('grounds Ask the Match answers in DB context and refuses unanswerable questions', async () => {
-    const grounded = await askTheMatch(sampleContext, 'Who is the top batter?', {
+  it('fails closed when configured Gemini moderation times out, errors, or returns invalid data', async () => {
+    const timeout = await moderateChatMessage('Great shot!', {
       apiKey: 'test-key',
-      fetchImpl: mockGeminiTextResponse('A. Sharma leads with 24 runs off 15 balls.'),
+      timeoutMs: 10,
+      fetchImpl: async (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
     });
-    assert.equal(grounded.source, 'gemini');
-    assert.equal(grounded.refused, false);
-    assert.match(grounded.answer, /A\. Sharma/);
+    assert.equal(timeout.allowed, false);
+    assert.equal(timeout.degradedReason, 'timeout');
 
-    // Gemini explicit REFUSAL: prefix converted into refused: true (question not in fast regex)
-    const aiRefusal = await askTheMatch(sampleContext, 'Which end is the bowler running in from?', {
+    const serverError = await moderateChatMessage('Great shot!', {
       apiKey: 'test-key',
-      fetchImpl: mockGeminiTextResponse('REFUSAL: Stored match data does not record the bowling end.'),
+      fetchImpl: async () => new Response('Unavailable', { status: 503 }),
     });
-    assert.equal(aiRefusal.source, 'gemini');
-    assert.equal(aiRefusal.refused, true);
-    assert.match(aiRefusal.answer, /bowling end/i);
+    assert.equal(serverError.allowed, false);
+    assert.equal(serverError.degradedReason, 'api_error');
 
-    // Obviously out-of-scope topic refused immediately before spending Gemini quota
-    let calledForWeather = false;
-    const weatherRefusal = await askTheMatch(sampleContext, 'What is the weather forecast?', {
-      apiKey: 'test-key',
-      fetchImpl: async () => {
-        calledForWeather = true;
-        return new Response('', { status: 200 });
-      },
-    });
-    assert.equal(weatherRefusal.refused, true);
-    assert.equal(calledForWeather, false);
-
-    // Rate-limited Gemini falls back to DB-grounded answer without fabricating stats
-    const degraded = await askTheMatch(sampleContext, 'What is the current score?', {
+    const rateLimited = await moderateChatMessage('Great shot!', {
       apiKey: 'test-key',
       fetchImpl: async () => new Response('Rate limited', { status: 429 }),
     });
-    assert.equal(degraded.source, 'fallback');
-    assert.equal(degraded.degradedReason, 'rate_limited');
-    assert.equal(degraded.refused, false);
-    assert.match(degraded.answer, /42\/2/);
+    assert.equal(rateLimited.allowed, false);
+    assert.equal(rateLimited.degradedReason, 'rate_limited');
 
-    // Empty match cycle refuses immediately before spending Gemini quota
-    let calledOnEmpty = false;
+    const invalid = await moderateChatMessage('Great shot!', {
+      apiKey: 'test-key',
+      fetchImpl: mockGeminiTextResponse('not JSON'),
+    });
+    assert.equal(invalid.allowed, false);
+    assert.equal(invalid.degradedReason, 'invalid_response');
+
+    const unconfigured = await moderateChatMessage('Great shot!', { apiKey: '' });
+    assert.equal(unconfigured.allowed, true);
+    assert.equal(unconfigured.degradedReason, 'unconfigured');
+  });
+
+  it('answers Ask the Match only from stored facts and refuses unsupported questions', async () => {
+    const grounded = await askTheMatch(sampleContext, 'Who is the top batter?');
+    assert.equal(grounded.source, 'database');
+    assert.equal(grounded.refused, false);
+    assert.match(grounded.answer, /A\. Sharma/);
+    assert.match(grounded.answer, /24 runs off 15 balls/);
+
+    const currentScore = await askTheMatch(sampleContext, 'What is the current score and run rate?');
+    assert.match(currentScore.answer, /42\/2/);
+    assert.match(currentScore.answer, /RR 8\.4/);
+
+    const topBowler = await askTheMatch(sampleContext, 'Who is the top bowler?');
+    assert.match(topBowler.answer, /Y\. Chahal/);
+    assert.match(topBowler.answer, /2 wickets for 14 runs/);
+
+    const wickets = await askTheMatch(sampleContext, 'How many wickets have fallen?');
+    assert.match(wickets.answer, /2 wickets recorded/);
+
+    const weatherRefusal = await askTheMatch(sampleContext, 'What is the weather forecast?');
+    assert.equal(weatherRefusal.refused, true);
+    assert.match(weatherRefusal.answer, /does not contain/i);
+
     const emptyRefusal = await askTheMatch(
       { ...sampleContext, totalBallsCurrentCycle: 0 },
-      'What is the current score?',
-      {
-        apiKey: 'test-key',
-        fetchImpl: async () => {
-          calledOnEmpty = true;
-          return new Response('', { status: 200 });
-        },
-      }
+      'What is the current score?'
     );
     assert.equal(emptyRefusal.refused, true);
-    assert.equal(calledOnEmpty, false);
+    assert.match(emptyRefusal.answer, /No deliveries have been recorded/);
   });
 });

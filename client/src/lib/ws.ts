@@ -2,9 +2,15 @@ import type {
   BallEvent,
   ChatMessageItem,
   LeaderboardEntry,
+  MatchInningsSummary,
   MatchState,
   WsConnectionStatus,
 } from '../types';
+import {
+  buildMatchWebSocketUrl,
+  getConfiguredWebSocketUrl,
+  isProductionBuild,
+} from './backendUrls';
 
 export interface MatchWsCallbacks {
   onStatusChange: (status: WsConnectionStatus) => void;
@@ -16,6 +22,7 @@ export interface MatchWsCallbacks {
     entries: LeaderboardEntry[],
     scoredOver?: { innings: number; over: number; actualRuns: number; actualBucket: string }
   ) => void;
+  onInningsSummary: (summary: MatchInningsSummary) => void;
   onError: (message: string) => void;
 }
 
@@ -25,6 +32,7 @@ export class MatchWebSocketClient {
   private stopped = false;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
+  private stableConnectionTimer: number | null = null;
   private readonly matchId: string;
   private readonly callbacks: MatchWsCallbacks;
 
@@ -45,6 +53,7 @@ export class MatchWebSocketClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.clearStableConnectionTimer();
     if (this.ws) {
       this.ws.onclose = null;
       this.ws.close();
@@ -60,8 +69,13 @@ export class MatchWebSocketClient {
   }
 
   private buildUrl(): string {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${protocol}//${window.location.host}/ws?matchId=${encodeURIComponent(this.matchId)}&since=${this.lastSeq}`;
+    return buildMatchWebSocketUrl({
+      configuredUrl: getConfiguredWebSocketUrl(),
+      fallbackOrigin: window.location.origin,
+      matchId: this.matchId,
+      since: this.lastSeq,
+      production: isProductionBuild(),
+    });
   }
 
   private connect(): void {
@@ -73,7 +87,6 @@ export class MatchWebSocketClient {
     this.ws = socket;
 
     socket.onopen = () => {
-      this.reconnectAttempt = 0;
       this.callbacks.onStatusChange('replaying');
     };
 
@@ -103,6 +116,7 @@ export class MatchWebSocketClient {
           if (typeof data.lastSeq === 'number' && data.lastSeq > this.lastSeq) {
             this.lastSeq = data.lastSeq;
           }
+          this.startStableConnectionTimer();
           this.callbacks.onStatusChange('live');
           break;
         case 'commentary':
@@ -111,6 +125,11 @@ export class MatchWebSocketClient {
             commentary: String(data.commentary ?? ''),
             status: String(data.status ?? 'ready'),
           });
+          break;
+        case 'innings_summary':
+          if (data.summary && typeof data.summary === 'object') {
+            this.callbacks.onInningsSummary(data.summary as MatchInningsSummary);
+          }
           break;
         case 'chat':
           if (data.message) {
@@ -146,11 +165,28 @@ export class MatchWebSocketClient {
   }
 
   private scheduleReconnect(): void {
+    this.clearStableConnectionTimer();
     this.callbacks.onStatusChange('reconnecting');
-    const delayMs = Math.min(10000, 1000 * Math.pow(1.6, this.reconnectAttempt));
+    const delayMs = Math.min(10000, Math.round(1000 * Math.pow(1.6, this.reconnectAttempt)));
     this.reconnectAttempt += 1;
     this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
       this.connect();
     }, delayMs);
+  }
+
+  private startStableConnectionTimer(): void {
+    this.clearStableConnectionTimer();
+    this.stableConnectionTimer = window.setTimeout(() => {
+      this.reconnectAttempt = 0;
+      this.stableConnectionTimer = null;
+    }, 30000);
+  }
+
+  private clearStableConnectionTimer(): void {
+    if (this.stableConnectionTimer !== null) {
+      window.clearTimeout(this.stableConnectionTimer);
+      this.stableConnectionTimer = null;
+    }
   }
 }

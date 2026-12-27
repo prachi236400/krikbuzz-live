@@ -1,4 +1,5 @@
 import { env } from '../config/env.js';
+import type { InningsSummaryStats } from '../models/MatchInningsSummary.js';
 import type { buildMatchContextForAI, serializeBall } from './matchService.js';
 
 export type BallForCommentary = ReturnType<typeof serializeBall>;
@@ -14,6 +15,7 @@ export type GeminiFailureReason =
 interface GeminiCallResult {
   text: string | null;
   failureReason?: GeminiFailureReason;
+  retryAfterMs?: number;
 }
 
 export interface ModerationResult {
@@ -27,12 +29,13 @@ export interface CommentaryResult {
   text: string;
   source: 'gemini' | 'fallback';
   degradedReason?: GeminiFailureReason;
+  retryAfterMs?: number;
 }
 
 export interface AskMatchResult {
   answer: string;
   refused: boolean;
-  source: 'gemini' | 'fallback';
+  source: 'database';
   degradedReason?: GeminiFailureReason;
 }
 
@@ -43,12 +46,75 @@ export interface GeminiCallOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface InningsHighlightsResult {
+  status: 'ready' | 'unavailable' | 'failed';
+  highlights: string[];
+}
+
+export type InningsHighlightsGenerator = (
+  stats: InningsSummaryStats
+) => Promise<InningsHighlightsResult>;
+
 const DEFAULT_GEMINI_TIMEOUT_MS = 8000;
+
+function parseRetryDelay(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const seconds = value.trim().match(/^(\d+(?:\.\d+)?)s$/i);
+  if (seconds) return Math.max(0, Math.ceil(Number(seconds[1]) * 1000));
+  const milliseconds = Number(value);
+  return Number.isFinite(milliseconds) && milliseconds >= 0
+    ? Math.ceil(milliseconds)
+    : undefined;
+}
+
+function getRetryAfterHeader(response: Response): number | undefined {
+  const value = response.headers.get('retry-after');
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+async function getProviderFailureDetails(
+  response: Response
+): Promise<{ retryAfterMs?: number; quotaExhausted: boolean }> {
+  let retryAfterMs = getRetryAfterHeader(response);
+  let quotaExhausted = response.status === 429;
+  try {
+    const body = (await response.clone().json()) as {
+      error?: {
+        status?: unknown;
+        message?: unknown;
+        details?: Array<{ retryDelay?: unknown; reason?: unknown }>;
+      };
+    };
+    const errorStatus =
+      typeof body.error?.status === 'string' ? body.error.status.toLocaleUpperCase() : '';
+    const errorMessage =
+      typeof body.error?.message === 'string' ? body.error.message : '';
+    const errorReasons =
+      body.error?.details?.map((detail) =>
+        typeof detail.reason === 'string' ? detail.reason.toLocaleUpperCase() : ''
+      ) ?? [];
+    quotaExhausted ||= errorStatus === 'RESOURCE_EXHAUSTED' ||
+      errorReasons.some((reason) => reason.includes('QUOTA') || reason.includes('RATE_LIMIT')) ||
+      /\bquota\b.{0,40}\b(exhausted|exceeded|limit)\b|\brate.?limit\b/i.test(errorMessage);
+    const retryInfo = body.error?.details
+      ?.map((detail) => parseRetryDelay(detail.retryDelay))
+      .find((delay): delay is number => delay !== undefined);
+    if (retryInfo !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, retryInfo);
+  } catch {
+    // Error bodies are optional; the status and Retry-After header remain useful.
+  }
+  return { retryAfterMs, quotaExhausted };
+}
 
 function sanitizeSingleLine(text: string, maxLength = 220): string {
   const collapsed = text.replace(/\s+/g, ' ').trim();
-  if (collapsed.length <= maxLength) return collapsed;
-  return `${collapsed.slice(0, maxLength - 3).trimEnd()}...`;
+  const limitedWords = collapsed.split(' ').slice(0, 22).join(' ');
+  if (limitedWords.length <= maxLength) return limitedWords;
+  return `${limitedWords.slice(0, maxLength - 3).trimEnd()}...`;
 }
 
 async function callGemini(
@@ -95,14 +161,14 @@ async function callGemini(
       }),
     });
 
-    if (response.status === 429) {
-      console.warn('Gemini API rate limit hit (HTTP 429); using grounded fallback.');
-      return { text: null, failureReason: 'rate_limited' };
-    }
-
     if (!response.ok) {
-      console.warn(`Gemini API error (HTTP ${response.status}); using grounded fallback.`);
-      return { text: null, failureReason: 'api_error' };
+      const { retryAfterMs, quotaExhausted } = await getProviderFailureDetails(response);
+      if (quotaExhausted) {
+        console.warn(`Gemini API quota or rate limit hit (HTTP ${response.status}).`);
+        return { text: null, failureReason: 'rate_limited', retryAfterMs };
+      }
+      console.warn(`Gemini API error (HTTP ${response.status}).`);
+      return { text: null, failureReason: 'api_error', retryAfterMs };
     }
 
     const data = (await response.json()) as {
@@ -120,10 +186,10 @@ async function callGemini(
     return { text };
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      console.warn(`Gemini API request timed out after ${timeoutMs}ms; using grounded fallback.`);
+      console.warn(`Gemini API request timed out after ${timeoutMs}ms.`);
       return { text: null, failureReason: 'timeout' };
     }
-    console.warn('Gemini API request failed; using grounded fallback.');
+    console.warn('Gemini API request failed.');
     return { text: null, failureReason: 'api_error' };
   } finally {
     clearTimeout(timeout);
@@ -131,6 +197,132 @@ async function callGemini(
 }
 
 // Fast deterministic safety net for clear abuse, slurs, harassment, and violent threats
+const SUMMARY_KEYS = ['scoreHighlight', 'batterHighlight', 'turningPointHighlight'] as const;
+const NON_NAME_CAPITALIZED_WORDS = new Set([
+  'A',
+  'After',
+  'An',
+  'At',
+  'From',
+  'In',
+  'The',
+  'Their',
+  'This',
+  'Turning',
+  'With',
+]);
+
+function containsText(haystack: string, value: string): boolean {
+  return haystack.toLocaleLowerCase().includes(value.toLocaleLowerCase());
+}
+
+function hasOnlyNumbersFrom(line: string, allowedValues: Array<number | string>): boolean {
+  const allowed = new Set(allowedValues.map(String));
+  return [...line.matchAll(/\d+(?:\.\d+)?/g)].every((match) => allowed.has(match[0]));
+}
+
+function hasOnlyKnownNames(line: string, stats: InningsSummaryStats): boolean {
+  const knownNames = [
+    stats.battingTeam,
+    stats.bowlingTeam,
+    stats.topBatter?.name,
+    stats.topBowler?.name,
+    stats.turningPoint?.batter,
+    stats.turningPoint?.bowler,
+  ]
+    .filter((name): name is string => Boolean(name))
+    .flatMap((name) => name.split(/\s+/))
+    .map((name) => name.toLocaleLowerCase());
+  const capitalizedWords = line.match(/\b[A-Z][a-z]+\b/g) ?? [];
+  return capitalizedWords.every(
+    (word) =>
+      NON_NAME_CAPITALIZED_WORDS.has(word) || knownNames.includes(word.toLocaleLowerCase())
+  );
+}
+
+function validateInningsHighlights(parsed: unknown, stats: InningsSummaryStats): string[] | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const output = parsed as Record<string, unknown>;
+  if (
+    Object.keys(output).length !== SUMMARY_KEYS.length ||
+    !SUMMARY_KEYS.every((key) => typeof output[key] === 'string') ||
+    !stats.topBatter ||
+    !stats.topBowler ||
+    !stats.turningPoint
+  ) {
+    return null;
+  }
+
+  const highlights = SUMMARY_KEYS.map((key) => (output[key] as string).replace(/\s+/g, ' ').trim());
+  if (
+    highlights.some(
+      (line) => line.length === 0 || line.length > 240 || line.split(' ').length > 32
+    )
+  ) {
+    return null;
+  }
+
+  const [score, batter, turningPoint] = highlights;
+  const topBatter = stats.topBatter;
+  const topBowler = stats.topBowler;
+  const event = stats.turningPoint;
+  const valid =
+    containsText(score, stats.battingTeam) &&
+    containsText(score, `${stats.runs}/${stats.wickets}`) &&
+    containsText(score, stats.overs) &&
+    hasOnlyNumbersFrom(score, [stats.runs, stats.wickets, stats.overs]) &&
+    containsText(batter, topBatter.name) &&
+    containsText(batter, String(topBatter.runs)) &&
+    containsText(batter, String(topBatter.balls)) &&
+    hasOnlyNumbersFrom(batter, [topBatter.runs, topBatter.balls]) &&
+    containsText(turningPoint, topBowler.name) &&
+    containsText(turningPoint, String(topBowler.wickets)) &&
+    containsText(turningPoint, String(topBowler.runsConceded)) &&
+    containsText(turningPoint, event.batter) &&
+    containsText(turningPoint, event.bowler) &&
+    containsText(turningPoint, event.ballLabel) &&
+    containsText(turningPoint, `${event.inningsRuns}/${event.inningsWickets}`) &&
+    hasOnlyNumbersFrom(turningPoint, [
+      topBowler.wickets,
+      topBowler.runsConceded,
+      event.totalRuns,
+      event.inningsRuns,
+      event.inningsWickets,
+      event.ballLabel,
+    ]) &&
+    highlights.every((line) => hasOnlyKnownNames(line, stats));
+
+  return valid ? highlights : null;
+}
+
+export async function generateInningsHighlights(
+  stats: InningsSummaryStats,
+  options?: GeminiCallOptions
+): Promise<InningsHighlightsResult> {
+  const ai = await callGemini(
+    [
+      'Write exactly three concise natural-language highlights for a completed cricket innings.',
+      'Use only facts in the supplied verified database data. Do not infer or add names, statistics, causes, or events.',
+      'Return raw JSON with exactly these string keys: scoreHighlight, batterHighlight, turningPointHighlight.',
+      'The first line must state the batting team, score as runs/wickets, and overs.',
+      'The second line must state the top batter and their runs and balls.',
+      'The third line must state the top bowler with wickets and runs conceded, and describe the supplied turning-point ball and score.',
+      'Do not use numbers or player/team names other than those supplied. Each line must be under 32 words.',
+    ].join(' '),
+    `Verified innings data: ${JSON.stringify(stats)}`,
+    options
+  );
+
+  if (!ai.text) return { status: 'unavailable', highlights: [] };
+  try {
+    const cleaned = ai.text.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
+    const highlights = validateInningsHighlights(JSON.parse(cleaned), stats);
+    return highlights ? { status: 'ready', highlights } : { status: 'failed', highlights: [] };
+  } catch {
+    return { status: 'failed', highlights: [] };
+  }
+}
+
 const BLOCKED_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
   { regex: /\b(kill yourself|kys|i will kill you|die\s+you|go die)\b/i, reason: 'Threatening or self-harm language is not allowed.' },
   { regex: /\b(fuck(ing|er)?|motherfucker|shithead|asshole|bastard|bitch|cunt|slut|whore|dickhead)\b/i, reason: 'Profane or abusive language is not allowed.' },
@@ -183,30 +375,38 @@ export async function moderateChatMessage(
         };
       }
       return {
-        allowed: true,
-        reason: null,
+        allowed: false,
+        reason: 'Chat moderation could not validate the message.',
         source: 'fallback',
         degradedReason: 'invalid_response',
       };
     } catch {
       return {
-        allowed: true,
-        reason: null,
+        allowed: false,
+        reason: 'Chat moderation could not validate the message.',
         source: 'fallback',
         degradedReason: 'invalid_response',
       };
     }
   }
 
+  if (ai.failureReason === 'unconfigured') {
+    return {
+      allowed: true,
+      reason: null,
+      source: 'fallback',
+      degradedReason: 'unconfigured',
+    };
+  }
   return {
-    allowed: true,
-    reason: null,
+    allowed: false,
+    reason: 'Chat moderation is temporarily unavailable.',
     source: 'fallback',
     degradedReason: ai.failureReason,
   };
 }
 
-function buildFallbackCommentary(ball: BallForCommentary): string {
+export function buildFallbackCommentary(ball: BallForCommentary): string {
   const prefix = `${ball.ballLabel} (${ball.bowler} to ${ball.batter}):`;
   if (ball.isWicket) {
     return `${prefix} WICKET! ${ball.batter} is ${ball.dismissal ?? 'out'}.`;
@@ -275,13 +475,14 @@ export async function generateBallCommentary(
     text: sanitizeSingleLine(buildFallbackCommentary(ball)),
     source: 'fallback',
     degradedReason: ai.failureReason,
+    retryAfterMs: ai.retryAfterMs,
   };
 }
 
 const UNANSWERABLE_TOPICS =
   /\b(weather|temperature|rain|humidity|forecast|pitch report|toss|umpire|crowd attendance|attendance|stadium capacity|birthdate|birthday|age|salary|wife|girlfriend|career|world cup|ipl|history|last year|yesterday|who will win|predict who|probability|odds|president|bitcoin|recipe)\b/i;
 
-function answerFromContextFallback(context: MatchAIContext, question: string): AskMatchResult {
+function answerFromStoredFacts(context: MatchAIContext, question: string): AskMatchResult {
   const q = question.toLowerCase();
   const s = context.currentInningsState;
 
@@ -290,7 +491,7 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
       answer:
         "I can't answer that because the stored match data does not contain that information. Ask about the score, overs, run rate, wickets, extras, top batters, top bowlers, or recent deliveries.",
       refused: true,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -299,31 +500,31 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
       answer:
         'No deliveries have been recorded in the current match cycle yet, so there are no match statistics to report yet.',
       refused: true,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
   if (q.includes('top batter') || q.includes('most runs') || q.includes('highest scorer')) {
     const top = context.topBatters[0];
     if (!top) {
-      return { answer: 'No batter statistics are stored yet.', refused: true, source: 'fallback' };
+      return { answer: 'No batter statistics are stored yet.', refused: true, source: 'database' };
     }
     return {
       answer: `${top.name} leads the current innings with ${top.runs} run${top.runs === 1 ? '' : 's'} off ${top.balls} ball${top.balls === 1 ? '' : 's'} (${top.fours} fours, ${top.sixes} sixes).`,
       refused: false,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
   if (q.includes('top bowler') || q.includes('most wickets') || q.includes('best bowler')) {
     const top = context.topBowlers[0];
     if (!top) {
-      return { answer: 'No bowler statistics are stored yet.', refused: true, source: 'fallback' };
+      return { answer: 'No bowler statistics are stored yet.', refused: true, source: 'database' };
     }
     return {
       answer: `${top.name} leads the current innings bowling with ${top.wickets} wicket${top.wickets === 1 ? '' : 's'} for ${top.runsConceded} run${top.runsConceded === 1 ? '' : 's'} across ${top.legalBalls} legal ball${top.legalBalls === 1 ? '' : 's'}.`,
       refused: false,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -332,14 +533,14 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
       return {
         answer: `No wickets have fallen in the current cycle. Score is ${s.battingTeam} ${s.runs}/${s.wickets} in ${s.overs} overs.`,
         refused: false,
-        source: 'fallback',
+        source: 'database',
       };
     }
     const lastW = context.wickets[context.wickets.length - 1];
     return {
       answer: `${context.wickets.length} wicket${context.wickets.length === 1 ? '' : 's'} recorded in this cycle (${s.wickets} in the current innings). Latest: ${lastW.batter} (${lastW.dismissal ?? 'out'}) off ${lastW.bowler} at ${lastW.ballLabel}.`,
       refused: false,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -347,7 +548,7 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
     return {
       answer: `There have been ${s.extras} extra${s.extras === 1 ? '' : 's'} in the current innings (${s.battingTeam} ${s.runs}/${s.wickets} in ${s.overs} overs).`,
       refused: false,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -356,14 +557,14 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
       return {
         answer: `No chase target is set yet because the match is in Innings 1 (${s.battingTeam} ${s.runs}/${s.wickets} in ${s.overs} overs).`,
         refused: false,
-        source: 'fallback',
+        source: 'database',
       };
     }
     const needed = Math.max(0, context.target - s.runs);
     return {
       answer: `The target is ${context.target}. ${s.battingTeam} is ${s.runs}/${s.wickets} in ${s.overs} overs and needs ${needed} more run${needed === 1 ? '' : 's'}.`,
       refused: false,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -380,7 +581,7 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
     return {
       answer: `Innings ${context.currentInnings}: ${s.battingTeam} is ${s.runs}/${s.wickets} in ${s.overs} overs (RR ${s.runRate}). At the crease: ${s.striker} and ${s.nonStriker}; bowling: ${s.bowler}.${targetNote}`,
       refused: false,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -388,22 +589,21 @@ function answerFromContextFallback(context: MatchAIContext, question: string): A
     answer:
       "I can't answer that from the stored match data. Try asking about the current score, overs, run rate, wickets, extras, target, top batter, or top bowler.",
     refused: true,
-    source: 'fallback',
+    source: 'database',
   };
 }
 
 export async function askTheMatch(
   context: MatchAIContext,
-  question: string,
-  options?: GeminiCallOptions
+  question: string
 ): Promise<AskMatchResult> {
-  // Fast refusal on clearly unanswerable topics or empty match cycle before spending Gemini quota
+  // Refuse unknown topics before answering from the finite, database-backed fact set.
   if (UNANSWERABLE_TOPICS.test(question)) {
     return {
       answer:
         "I can't answer that because the stored match data does not contain that information. Ask about the score, overs, run rate, wickets, extras, top batters, top bowlers, or recent deliveries.",
       refused: true,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
@@ -412,40 +612,9 @@ export async function askTheMatch(
       answer:
         'No deliveries have been recorded in the current match cycle yet, so there are no match statistics to report yet.',
       refused: true,
-      source: 'fallback',
+      source: 'database',
     };
   }
 
-  const ai = await callGemini(
-    [
-      'You are Ask the Match, a strictly grounded cricket stats assistant.',
-      'Answer using ONLY the JSON match data provided below.',
-      'Never invent statistics, career history, weather, toss details, crowd numbers, or predictions.',
-      'If the stored match data cannot directly answer the question, start your reply with "REFUSAL:" and explicitly state that the stored match data does not contain that information.',
-      'Keep answers concise (1-3 sentences).',
-    ].join(' '),
-    `Stored match data:\n${JSON.stringify(context)}\n\nQuestion: ${question}`,
-    options
-  );
-
-  if (ai.text) {
-    if (ai.text.toUpperCase().startsWith('REFUSAL:')) {
-      return {
-        answer: ai.text.replace(/^REFUSAL:\s*/i, '').trim(),
-        refused: true,
-        source: 'gemini',
-      };
-    }
-    return {
-      answer: ai.text,
-      refused: false,
-      source: 'gemini',
-    };
-  }
-
-  const fallback = answerFromContextFallback(context, question);
-  return {
-    ...fallback,
-    degradedReason: ai.failureReason,
-  };
+  return answerFromStoredFacts(context, question);
 }

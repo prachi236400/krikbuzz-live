@@ -2,8 +2,11 @@ import type http from 'node:http';
 import { URL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { env } from '../config/env.js';
+import { isClientOriginAllowed, parseClientOrigins } from '../config/origin.js';
 import { Ball, type IBall } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
+import { RedisPubSub } from './redisPubSub.js';
+import type { SerializedInningsSummary } from '../services/inningsSummaryService.js';
 import {
   serializeBall,
   serializeMatch,
@@ -18,6 +21,7 @@ export type WsOutboundMessage =
   | { type: 'snapshot'; matchId: string; match: ReturnType<typeof serializeMatch>; replaying: boolean }
   | { type: 'replay_complete'; matchId: string; lastSeq: number; replayedCount: number }
   | { type: 'commentary'; matchId: string; seq: number; commentary: string; status: string }
+  | { type: 'innings_summary'; matchId: string; summary: SerializedInningsSummary }
   | { type: 'chat'; matchId: string; message: Record<string, unknown> }
   | {
       type: 'leaderboard';
@@ -32,12 +36,14 @@ interface ClientState {
   socket: WebSocket;
   matchId: string;
   replaying: boolean;
+  catchUpRequired: boolean;
   lastSentSeq: number;
   queue: WsOutboundMessage[];
   isAlive: boolean;
 }
 
 export interface MatchWebSocketHubOptions {
+  redisUrl?: string;
   /**
    * Optional hook invoked strictly during replay (after reading the MongoDB history
    * and before draining the buffered live queue). Used by automated tests to
@@ -54,9 +60,19 @@ export class MatchWebSocketHub {
   private readonly clientsByMatch = new Map<string, Set<ClientState>>();
   private readonly heartbeatTimer: NodeJS.Timeout;
   private readonly options: MatchWebSocketHubOptions;
+  private readonly redis: RedisPubSub | null;
+  private readonly remoteBallQueues = new Map<string, Promise<void>>();
 
   constructor(server: http.Server, options: MatchWebSocketHubOptions = {}) {
     this.options = options;
+    const redisUrl = options.redisUrl ?? env.REDIS_URL;
+    this.redis = redisUrl
+      ? new RedisPubSub(
+          redisUrl,
+          (matchId, payload) => this.receiveRedisMessage(matchId, payload),
+          () => void this.catchUpConnectedClients()
+        )
+      : null;
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on('upgrade', (request, socket, head) => {
@@ -69,6 +85,13 @@ export class MatchWebSocketHub {
       }
 
       if (parsedUrl.pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
+
+      const allowedOrigins = parseClientOrigins(env.CLIENT_ORIGIN);
+      if (!isClientOriginAllowed(request.headers.origin, allowedOrigins, env.NODE_ENV)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
@@ -122,6 +145,7 @@ export class MatchWebSocketHub {
       }
     }
     this.clientsByMatch.clear();
+    this.redis?.close();
     return new Promise((resolve) => {
       this.wss.close(() => resolve());
     });
@@ -137,6 +161,15 @@ export class MatchWebSocketHub {
   }
 
   public broadcastBall(matchId: string, payload: BallBroadcastPayload): void {
+    this.broadcastBallLocally(matchId, payload);
+    this.redis?.publish(matchId, payload);
+  }
+
+  public isRedisReady(): boolean {
+    return this.redis?.isReady ?? false;
+  }
+
+  private broadcastBallLocally(matchId: string, payload: BallBroadcastPayload): void {
     const clients = this.clientsByMatch.get(matchId);
     if (!clients) return;
 
@@ -159,6 +192,11 @@ export class MatchWebSocketHub {
       this.broadcastBall(matchId, payload as BallBroadcastPayload);
       return;
     }
+    this.broadcastMessageLocally(matchId, payload);
+    this.redis?.publish(matchId, payload);
+  }
+
+  private broadcastMessageLocally(matchId: string, payload: WsOutboundMessage): void {
     const clients = this.clientsByMatch.get(matchId);
     if (!clients) return;
 
@@ -175,11 +213,104 @@ export class MatchWebSocketHub {
     }
   }
 
+  private receiveRedisMessage(matchId: string, payload: Record<string, unknown>): void {
+    if (payload.matchId !== matchId || typeof payload.type !== 'string') return;
+    if (payload.type === 'ball') {
+      if (!Number.isInteger(payload.seq) || (payload.seq as number) < 1) return;
+      const ball = payload as unknown as BallBroadcastPayload;
+      const previous = this.remoteBallQueues.get(matchId) ?? Promise.resolve();
+      const current = previous
+        .catch((error) => {
+          console.error(`Earlier Redis ball delivery failed for match '${matchId}':`, error);
+        })
+        .then(() => this.broadcastRemoteBall(matchId, ball));
+      this.remoteBallQueues.set(matchId, current);
+      void current
+        .catch((error) => {
+          console.error(`Redis ball delivery failed for match '${matchId}':`, error);
+        })
+        .finally(() => {
+          if (this.remoteBallQueues.get(matchId) === current) {
+            this.remoteBallQueues.delete(matchId);
+          }
+        });
+      return;
+    }
+    this.broadcastMessageLocally(matchId, payload as unknown as WsOutboundMessage);
+  }
+
+  private async broadcastRemoteBall(matchId: string, payload: BallBroadcastPayload): Promise<void> {
+    const clients = this.clientsByMatch.get(matchId);
+    if (!clients) return;
+
+    for (const client of Array.from(clients)) {
+      if (client.socket.readyState !== WebSocket.OPEN) {
+        this.removeClient(client);
+        continue;
+      }
+      if (client.replaying) {
+        client.queue.push(payload);
+        continue;
+      }
+      if (payload.seq > client.lastSentSeq + 1) {
+        await this.catchUpClient(client);
+      }
+      this.sendBallIfNew(client, payload);
+    }
+  }
+
+  private async catchUpConnectedClients(): Promise<void> {
+    for (const clients of Array.from(this.clientsByMatch.values())) {
+      await Promise.all(
+        Array.from(clients, (client) => {
+          if (client.replaying) {
+            client.catchUpRequired = true;
+            return Promise.resolve();
+          }
+          return this.catchUpClient(client);
+        })
+      );
+    }
+  }
+
+  private async catchUpClient(client: ClientState): Promise<void> {
+    if (client.replaying || client.socket.readyState !== WebSocket.OPEN) return;
+    client.replaying = true;
+    try {
+      do {
+        client.catchUpRequired = false;
+        await this.replayFromDatabase(client, client.lastSentSeq);
+        while (client.queue.length > 0 && client.socket.readyState === WebSocket.OPEN) {
+          const queued = client.queue.splice(0);
+          const balls = queued
+            .filter((msg): msg is BallBroadcastPayload => msg.type === 'ball')
+            .sort((a, b) => a.seq - b.seq);
+          const otherMessages = queued.filter((msg) => msg.type !== 'ball');
+
+          for (const ball of balls) {
+            if (ball.seq > client.lastSentSeq + 1) {
+              await this.replayFromDatabase(client, client.lastSentSeq);
+            }
+            this.sendBallIfNew(client, ball);
+          }
+          for (const message of otherMessages) {
+            this.safeSend(client, message);
+          }
+        }
+      } while (client.catchUpRequired && client.socket.readyState === WebSocket.OPEN);
+    } catch (error) {
+      console.error(`WebSocket live catch-up failed for '${client.matchId}':`, error);
+    } finally {
+      client.replaying = false;
+    }
+  }
+
   private async handleConnection(ws: WebSocket, matchId: string, since: number): Promise<void> {
     const client: ClientState = {
       socket: ws,
       matchId,
       replaying: true,
+      catchUpRequired: false,
       lastSentSeq: since,
       queue: [],
       isAlive: true,
@@ -300,6 +431,10 @@ export class MatchWebSocketHub {
       }
 
       client.replaying = false;
+      if (client.catchUpRequired) {
+        client.catchUpRequired = false;
+        await this.catchUpClient(client);
+      }
 
       if (ws.readyState === WebSocket.OPEN) {
         this.safeSend(client, {

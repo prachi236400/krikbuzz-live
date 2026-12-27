@@ -7,6 +7,7 @@ export function createHealthRouter(): Router {
 
   router.get('/health', (_req, res) => {
     const dbConnected = isDatabaseConnected();
+    res.setHeader('Cache-Control', 'no-store');
     res.status(dbConnected ? 200 : 503).json({
       status: dbConnected ? 'ok' : 'degraded',
       service: 'krikbuzz-live',
